@@ -40,4 +40,8 @@ void app_terminal(const char *arg);
 void app_settings(const char *arg);
 void app_viewer(const char *arg);
 void app_browser(const char *arg);
+void app_wayback(const char *arg);
+void app_pins(const char *arg);
+void app_webpicture(const char *arg);
+void app_hwsettings(const char *arg);
 void app_network(const char *arg);

@@ -5,7 +5,7 @@
 #include "esp_err.h"
 
 #define VGA_W 640
-#define VGA_H 480
+#define VGA_H 400
 #define VGA_ABS_SPAN_X 678   // H total 848 * 0.8: width of a standard-timing capture in our pixels
 
 // RGB222 pixel: bits [1:0]=R, [3:2]=G, [5:4]=B, each 0..3

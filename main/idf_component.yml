@@ -15,4 +15,5 @@ dependencies:
   #   # All dependencies of `main` are public by default.
   #   public: true
   espressif/usb_host_hid: ^1.0
+  espressif/usb_host_msc: ^1.1
   espressif/elf_loader: "*"

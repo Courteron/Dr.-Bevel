@@ -1,0 +1,29 @@
+; Bevel OS firefox - old Firefox logo (blue globe wrapped by the fox)
+size 16 16
+color B 0 1 3
+color C 2 3 3
+color E 2 0 0
+color K 1 0 0
+color L 1 2 3
+color N 0 0 2
+color O 3 2 0
+color R 3 1 0
+color W 3 3 3
+color Y 3 3 1
+---
+................
+................
+.....ERRRE......
+...ERYYOORRR....
+..EYYNNNYYRK.R..
+.EYNNBBBNNROOR..
+.YNBBBBBBNOOOO..
+.ONBBLLBNOOOOO..
+..BBLLLBNOOOOO..
+..BLCCLBNOOOOO..
+WWNLCBBLNOOWWW..
+.OONCBBNOOWWW...
+.OONLBBBKWWWE...
+.OO..BBBBKWE....
+................
+................

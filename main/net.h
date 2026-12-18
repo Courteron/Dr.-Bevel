@@ -18,4 +18,8 @@ void net_disconnect(bool forget);
 // status, or a negative value: -1 no network, -2 connection failed, -3 too large, -4 cancelled, -5 no memory.
 int net_fetch(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
               int max_bytes, volatile bool *cancel, volatile int *progress);
+// Same as net_fetch, but a page longer than max_bytes is cut there instead of failing with -3
+// (used by Wayback mode to keep memory use bounded).
+int net_fetch_soft(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+                   int max_bytes, volatile bool *cancel, volatile int *progress);
 const char *net_error_text(int code);

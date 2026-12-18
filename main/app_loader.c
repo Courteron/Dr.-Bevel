@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/reent.h>
 #include "esp_ipc.h"
@@ -30,9 +31,16 @@
 #include "fsutil.h"
 #include "comp.h"
 #include "../apps/bevel.h"
+#include "hw.h"
+#include "usb_storage.h"
+#include "net.h"
+#include <dirent.h>
+#include "lwip/sockets.h"
+#include "lwip/netdb.h"
 
 #define MAX_APPS 4
 #define MAX_APP_FILES 8
+#define MAX_APP_SOCKS 4
 #define APP_MAGIC 0x42564C31  // "BVL1"
 
 typedef struct mem_hdr { struct mem_hdr *next, *prev; uint32_t size; uint32_t magic; } mem_hdr_t;
@@ -53,6 +61,8 @@ typedef struct {
     volatile uint32_t last_poll_ms;
     mem_hdr_t *mem;
     FILE *files[MAX_APP_FILES];
+    int socks[MAX_APP_SOCKS];       // open TCP sockets (fd + 1), 0 = free
+    bool i2c_open, spi_open, uart_open[3];   // buses this app opened (closed when it ends)
     uint32_t mem_bytes, image_bytes;
     uint32_t crash_cause, crash_pc, crash_addr;
 } app_t;
@@ -134,7 +144,7 @@ static void gui_open(void *arg)
     if (a->win) return;
     if (r->w < 64) r->w = 64;
     if (r->h < 32) r->h = 32;
-    if (r->w > VGA_W) r->w = VGA_W;
+    if (r->w > SCR_W) r->w = SCR_W;
     if (r->h > DESK_H - TITLE_H - 2 * BORDER_W - 1) r->h = DESK_H - TITLE_H - 2 * BORDER_W - 1;
     a->canvas = heap_caps_aligned_alloc(16, r->w * r->h + 16, MALLOC_CAP_SPIRAM);
     if (!a->canvas) return;
@@ -149,7 +159,7 @@ static void gui_open(void *arg)
     w->on_close = appwin_close;
     a->canvas_w = ui_canvas(w, 0, 0, r->w, r->h, &cv_ops, true);
     a->win = w;
-    if (w->r.w > VGA_W) { w->r.x = (VGA_W - w->r.w) / 2; w->r.y = 8; }   // full-width canvas: borders hang off the sides
+    if (w->r.w > SCR_W) { w->r.x = (SCR_W - w->r.w) / 2; w->r.y = 8; }   // full-width canvas: borders hang off the sides
     wm_show(w);
     r->res = 0;
 }
@@ -262,6 +272,17 @@ static void api_flush_rect(int x, int y, int w, int h)
 static bool app_path(const char *in, char *out, int n)
 {
     if (!in || strstr(in, "..")) return false;
+    // "/sd/..." is the external SD card, everything else is the internal drive
+    if (!strncmp(in, SD_ROOT, 3) && (in[3] == '/' || in[3] == 0)) {
+        if (!hw_sd_mounted()) return false;
+        snprintf(out, n, "%s", in);
+        return true;
+    }
+    if (!strncmp(in, USB_ROOT, 4) && (in[4] == '/' || in[4] == 0)) {      // USB flash drive
+        if (!usb_storage_mounted()) return false;
+        snprintf(out, n, "%s", in);
+        return true;
+    }
     snprintf(out, n, "%s%s%s", DISK_ROOT, in[0] == '/' ? "" : "/", in);
     return true;
 }
@@ -476,10 +497,213 @@ static uintptr_t app_resolver(const char *name)
     return 0;
 }
 
+// ---------------------------------------------------------------- API v2: pins, SD card, network
+
+static int api_gpio_usable(int pin) { return hw_pin_usable(pin) ? 1 : 0; }
+static int api_gpio_mode(int pin, int mode) { return hw_gpio_mode(pin, mode); }
+static int api_gpio_write(int pin, int level) { return hw_gpio_write(pin, level); }
+static int api_gpio_read(int pin) { return hw_gpio_read(pin); }
+static int api_gpio_pwm(int pin, int f, int d) { return hw_gpio_pwm(pin, f, d); }
+static int api_gpio_analog(int pin) { return hw_gpio_analog(pin); }
+
+static int api_sd_mount(void) { ENTER_R(-1); int r = hw_sd_mount(); LEAVE; return r; }
+static void api_sd_unmount(void) { ENTER; hw_sd_unmount(); LEAVE; }
+static int api_sd_status(int *t, int *f) { return hw_sd_info(t, f); }
+
+static int api_sd_list(const char *dir, char *out, int max)
+{
+    ENTER_R(-1);
+    int count = -1;
+    char p[300];
+    bool usb = dir && !strncmp(dir, USB_ROOT, 4);
+    if (out && max > 1 && dir && (usb ? usb_storage_mounted() : hw_sd_mounted()) && !strstr(dir, "..")) {
+        const char *rest = usb ? (!strncmp(dir, USB_ROOT, 4) ? dir + 4 : dir) : (!strncmp(dir, SD_ROOT, 3) ? dir + 3 : dir);
+        snprintf(p, sizeof(p), "%s%s%s", usb ? USB_ROOT : SD_ROOT, rest[0] == '/' ? "" : "/", rest);
+        DIR *d = opendir(p);
+        if (d) {
+            int o = 0;
+            count = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                int l = strlen(e->d_name);
+                int need = l + 1 + (e->d_type == DT_DIR ? 1 : 0);
+                if (o + need >= max) break;
+                memcpy(out + o, e->d_name, l); o += l;
+                if (e->d_type == DT_DIR) out[o++] = '/';
+                out[o++] = '\n';
+                count++;
+            }
+            out[o] = 0;
+            closedir(d);
+        }
+    } else if (out && max > 0) out[0] = 0;
+    LEAVE;
+    return count;
+}
+
+static int api_net_status(char *ssid, int ssid_n, char *ip, int ip_n)
+{
+    ENTER_R(0);
+    net_boot();                       // joins the saved network if the radio is still off
+    net_status_t st;
+    net_status(&st);
+    if (ssid && ssid_n > 0) strlcpy(ssid, st.ssid, ssid_n);
+    if (ip && ip_n > 0) strlcpy(ip, st.ip, ip_n);
+    LEAVE;
+    return st.state == NET_CONNECTED ? BV_NET_CONNECTED : st.state == NET_CONNECTING ? BV_NET_CONNECTING : BV_NET_OFF;
+}
+
+static int api_net_get(const char *url, void *buf, int max, int *status)
+{
+    ENTER_R(-1);
+    int r = -22;
+    if (status) *status = 0;
+    if (url && buf && max > 1) {
+        net_boot();
+        char *body = NULL, ctype[40];
+        int len = 0;
+        int st = net_fetch_soft(url, &body, &len, ctype, sizeof(ctype), NULL, 0, max - 1, NULL, NULL);
+        if (st < 0) r = st;                           // -1 no network, -2 failed, -4 cancelled, -5 no memory
+        else {
+            if (status) *status = st;
+            if (len > max - 1) len = max - 1;
+            memcpy(buf, body, len);
+            ((char *)buf)[len] = 0;
+            r = len;
+        }
+        free(body);
+    }
+    LEAVE;
+    return r;
+}
+
+static int sock_slot(app_t *a, int h) { return (h >= 1 && h <= MAX_APP_SOCKS && a->socks[h - 1]) ? h - 1 : -1; }
+
+static int api_sock_open(const char *host, int port, int timeout_ms)
+{
+    ENTER_R(-1);
+    int res = -2;
+    if (!host || port < 1 || port > 65535) { LEAVE; return -22; }
+    net_status_t st;
+    net_status(&st);
+    if (st.state != NET_CONNECTED) { LEAVE; return -1; }
+    int slot = -1;
+    for (int i = 0; i < MAX_APP_SOCKS; i++) if (!a->socks[i]) { slot = i; break; }
+    if (slot < 0) { LEAVE; return -3; }
+    if (timeout_ms < 500) timeout_ms = 500;
+    if (timeout_ms > 30000) timeout_ms = 30000;
+    struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
+    char ports[8];
+    snprintf(ports, sizeof(ports), "%d", port);
+    if (getaddrinfo(host, ports, &hints, &ai) == 0 && ai) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, 0);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+            int c = connect(fd, ai->ai_addr, ai->ai_addrlen);
+            bool ok = (c == 0);
+            if (c < 0 && errno == EINPROGRESS) {
+                fd_set w; FD_ZERO(&w); FD_SET(fd, &w);
+                struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+                if (select(fd + 1, NULL, &w, NULL, &tv) > 0) {
+                    int err = 0; socklen_t l = sizeof(err);
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
+                    ok = err == 0;
+                }
+            }
+            if (ok) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK); a->socks[slot] = fd + 1; res = slot + 1; }
+            else close(fd);
+        }
+        freeaddrinfo(ai);
+    }
+    LEAVE;
+    return res;
+}
+
+static int api_sock_send(int h, const void *buf, int len)
+{
+    ENTER_R(-1);
+    int r = -22;
+    int s = sock_slot(a, h);
+    if (s >= 0 && buf && len >= 0) {
+        int sent = 0;
+        while (sent < len) {
+            int n = send(a->socks[s] - 1, (const char *)buf + sent, len - sent, 0);
+            if (n <= 0) { r = -2; break; }
+            sent += n;
+        }
+        if (sent == len) r = sent;
+    }
+    LEAVE;
+    return r;
+}
+
+static int api_sock_recv(int h, void *buf, int max, int timeout_ms)
+{
+    ENTER_R(-1);
+    int r = -22;
+    int s = sock_slot(a, h);
+    if (s >= 0 && buf && max > 0) {
+        int fd = a->socks[s] - 1;
+        if (timeout_ms < 0) timeout_ms = 0;
+        if (timeout_ms > 30000) timeout_ms = 30000;
+        fd_set rd; FD_ZERO(&rd); FD_SET(fd, &rd);
+        struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+        int sel = select(fd + 1, &rd, NULL, NULL, &tv);
+        if (sel == 0) r = 0;
+        else if (sel < 0) r = -2;
+        else { int n = recv(fd, buf, max, 0); r = n > 0 ? n : -2; }      // 0 from recv = closed by the server
+    }
+    LEAVE;
+    return r;
+}
+
+static void api_sock_close(int h)
+{
+    ENTER;
+    int s = sock_slot(a, h);
+    if (s >= 0) { close(a->socks[s] - 1); a->socks[s] = 0; }
+    LEAVE;
+}
+
+// ---------------------------------------------------------------- API v3: I2C, UART, SPI
+
+static int api_i2c_open(int sda, int scl, int khz) { ENTER_R(-1); int r = hw_i2c_open(sda, scl, khz); if (r == 0) a->i2c_open = true; LEAVE; return r; }
+static void api_i2c_close(void) { ENTER; if (a->i2c_open) { hw_i2c_close(); a->i2c_open = false; } LEAVE; }
+static int api_i2c_scan(uint8_t *f, int max) { ENTER_R(-1); int r = a->i2c_open ? hw_i2c_scan(f, max) : -1; LEAVE; return r; }
+static int api_i2c_write(int ad, const void *d, int n) { ENTER_R(-1); int r = a->i2c_open ? hw_i2c_write(ad, d, n) : -1; LEAVE; return r; }
+static int api_i2c_read(int ad, void *d, int n) { ENTER_R(-1); int r = a->i2c_open ? hw_i2c_read(ad, d, n) : -1; LEAVE; return r; }
+static int api_i2c_wr(int ad, const void *w, int wn, void *r_, int rn) { ENTER_R(-1); int r = a->i2c_open ? hw_i2c_write_read(ad, w, wn, r_, rn) : -1; LEAVE; return r; }
+
+static int api_uart_open(int p, int tx, int rx, int baud) { ENTER_R(-1); int r = hw_uart_open(p, tx, rx, baud); if (r == 0) a->uart_open[p] = true; LEAVE; return r; }
+static void api_uart_close(int p) { ENTER; if (p >= 1 && p <= 2 && a->uart_open[p]) { hw_uart_close(p); a->uart_open[p] = false; } LEAVE; }
+static int api_uart_write(int p, const void *b, int n) { ENTER_R(-1); int r = (p >= 1 && p <= 2 && a->uart_open[p]) ? hw_uart_write(p, b, n) : -1; LEAVE; return r; }
+static int api_uart_read(int p, void *b, int max, int ms) { ENTER_R(-1); int r = (p >= 1 && p <= 2 && a->uart_open[p]) ? hw_uart_read(p, b, max, ms) : -1; LEAVE; return r; }
+
+static int api_spi_open(int sck, int mosi, int miso, int cs, int khz, int mode) { ENTER_R(-1); int r = hw_spi_open(sck, mosi, miso, cs, khz, mode); if (r == 0) a->spi_open = true; LEAVE; return r; }
+static void api_spi_close(void) { ENTER; if (a->spi_open) { hw_spi_close(); a->spi_open = false; } LEAVE; }
+static int api_spi_xfer(const void *tx, void *rx, int n) { ENTER_R(-1); int r = a->spi_open ? hw_spi_transfer(tx, rx, n) : -1; LEAVE; return r; }
+
+static int api_usb_status(int *t, int *f)
+{
+    if (t) *t = 0;
+    if (f) *f = 0;
+    if (!usb_storage_mounted()) return 0;
+    uint64_t tot = 0, fr = 0;
+    if (fs_df(USB_ROOT, &tot, &fr)) { if (t) *t = (int)(tot >> 20); if (f) *f = (int)(fr >> 20); }
+    return 1;
+}
+
 static const bevel_api_t s_api = {
     BEVEL_API_VERSION, api_win_open, api_win_title, api_event, api_clear, api_fill, api_frame, api_pixel, api_line,
     api_text, api_text_width, api_blit, api_bevel, api_flush, api_flush_rect, api_file_read, api_file_write,
     api_ticks, api_sleep, api_random, api_alloc, api_free, api_msgbox, api_log, api_canvas,
+    api_gpio_usable, api_gpio_mode, api_gpio_write, api_gpio_read, api_gpio_pwm, api_gpio_analog,
+    api_sd_mount, api_sd_unmount, api_sd_status, api_sd_list,
+    api_net_status, api_net_get, api_sock_open, api_sock_send, api_sock_recv, api_sock_close,
+    api_i2c_open, api_i2c_close, api_i2c_scan, api_i2c_write, api_i2c_read, api_i2c_wr,
+    api_uart_open, api_uart_close, api_uart_write, api_uart_read,
+    api_spi_open, api_spi_close, api_spi_xfer,
+    api_usb_status,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -495,6 +719,10 @@ static void app_release(app_t *a)
 {
     gui_cleanup(a);
     for (int i = 0; i < MAX_APP_FILES; i++) if (a->files[i]) { fclose(a->files[i]); a->files[i] = NULL; }
+    for (int i = 0; i < MAX_APP_SOCKS; i++) if (a->socks[i]) { close(a->socks[i] - 1); a->socks[i] = 0; }
+    if (a->i2c_open) { hw_i2c_close(); a->i2c_open = false; }
+    if (a->spi_open) { hw_spi_close(); a->spi_open = false; }
+    for (int i = 1; i <= 2; i++) if (a->uart_open[i]) { hw_uart_close(i); a->uart_open[i] = false; }
     for (mem_hdr_t *h = a->mem; h;) { mem_hdr_t *n = h->next; free(h); h = n; }
     a->mem = NULL;
     free(a->canvas);

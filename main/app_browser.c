@@ -13,11 +13,15 @@
 #include "comp.h"
 #include "net.h"
 #include "fsutil.h"
+#include "png.h"
+#include "img_preview.h"
 
 #define MAX_PAGE (2 * 1024 * 1024)
 #define URL_MAX 512
 #define HIST_MAX 24
 #define MARGIN 8
+#define WB_FETCH_MAX (600 * 1024)   // Wayback mode: a longer capture is cut here
+#define WB_HTML_MAX  (400 * 1024)   // ... and the simplified page never exceeds this
 
 // box styles
 #define ST_BOLD 1
@@ -27,8 +31,14 @@
 #define ST_DIM  16
 #define ST_HR   32
 #define ST_FIELD 64
+#define ST_THUMB 128
 
-typedef struct { int32_t y; int16_t x, w; uint8_t h, style; int16_t link; uint32_t off; uint16_t len; } box_t;
+#define TH_MAX 48              // pictures shown as thumbnails on one page
+#define TH_SIZE 100            // a thumbnail fits in 100 x 100
+#define TH_FETCH_MAX (1024 * 1024)
+enum { TH_NONE = 0, TH_READY, TH_FAIL };
+typedef struct { uint8_t state, w, h; uint8_t *px; char *url; } thumb_t;
+typedef struct { int32_t y; int16_t x, w; uint8_t h, style; int16_t link; uint32_t off; uint16_t len; uint16_t aux; } box_t;   // aux: thumbnail number
 
 typedef struct {
     window_t *win;
@@ -44,10 +54,20 @@ typedef struct {
     char *hist[HIST_MAX]; int hpos, hlen;
     // loading
     volatile bool cancel; volatile int progress; bool loading; int gen, timer;
+    // Wayback mode
+    bool wb; char wb_date[9]; char wb_ts[15];
+    // a picture shown instead of a laid-out page
+    uint8_t *img; int img_w, img_h; char img_info[96];
+    // thumbnails of the pictures of the page
+    bool pics, th_dirty, th_busy;
+    thumb_t th[TH_MAX]; int nth, th_done, th_total;
+    uint32_t th_reflow;
 } browser_t;
 
 static browser_t *s_br;
 static void br_go(browser_t *b, const char *url, bool push);
+static void br_set_status(browser_t *b, const char *s);
+static void br_show_link(browser_t *b);
 
 // ================================================================ text pool, boxes, links
 
@@ -182,6 +202,7 @@ typedef struct {
     char word[200]; int wlen;
     char form_action[URL_MAX], form_hidden[256];
     bool skip_form;
+    int img_n;                  // pictures met so far (their thumbnail numbers)
 } lay_t;
 
 static int style_font(uint8_t st) { return (st & ST_MONO) ? FONT_MONO : (st & (ST_BOLD | ST_BIG)) ? FONT_UI_BOLD : FONT_UI; }
@@ -228,6 +249,30 @@ static void lay_box(lay_t *L, const char *s, int n, uint8_t st, int forced_w)
     L->gap_done = false;
 }
 
+static void thumb_fit(int aw, int ah, int *w, int *h)
+{
+    if (aw < 1 || ah < 1) { *w = *h = TH_SIZE; return; }                 // size unknown: room for a full thumbnail
+    if (aw > TH_SIZE || ah > TH_SIZE) {                                 // the longer side becomes 100
+        if (aw >= ah) { ah = (ah * TH_SIZE + aw / 2) / aw; aw = TH_SIZE; }
+        else { aw = (aw * TH_SIZE + ah / 2) / ah; ah = TH_SIZE; }
+    }
+    *w = aw < 8 ? 8 : aw; *h = ah < 8 ? 8 : ah;
+}
+
+// A thumbnail takes the room of its picture once decoded; before that, the room the <img> tag announces.
+static void lay_thumb(lay_t *L, int w, int h, int idx)
+{
+    int sp = L->space && L->x > L->indent ? gfx_text_w(" ", 1, FONT_UI) : 0;
+    if (L->x + sp + w > L->width && L->x > L->indent) { lay_newline(L, false); sp = 0; }
+    box_t *x = box_add(L->b);
+    if (!x) return;
+    x->x = L->x + sp; x->w = w; x->h = h; x->style = ST_THUMB; x->link = L->link; x->aux = (uint16_t)idx;
+    if (h > L->line_h) L->line_h = h;
+    L->x += sp + w;
+    L->space = false;
+    L->gap_done = false;
+}
+
 static uint8_t cur_style(lay_t *L)
 {
     return (L->bold ? ST_BOLD : 0) | (L->mono || L->pre ? ST_MONO : 0) | (L->big ? ST_BIG : 0) | (L->link >= 0 ? ST_LINK : 0) |
@@ -262,10 +307,21 @@ static void lay_char(lay_t *L, char c)
     L->word[L->wlen++] = c;
 }
 
-// One Unicode code point to what our ASCII fonts can show.
+// A Latin-1 letter or symbol the fonts can draw, as the 2 UTF-8 bytes the text functions expect. Both bytes go into the
+// same word, so a line break never cuts between them.
+static void lay_latin1(lay_t *L, unsigned cp)
+{
+    if (L->wlen + 2 > (int)sizeof(L->word)) lay_flush_word(L);
+    lay_char(L, (char)(0xC0 | (cp >> 6)));
+    lay_char(L, (char)(0x80 | (cp & 0x3F)));
+}
+
+// One Unicode code point: drawn as it is when the fonts have the glyph, otherwise folded to what they can show.
 static void lay_codepoint(lay_t *L, unsigned cp)
 {
     if (cp < 0x80) { lay_char(L, cp < 32 && cp != '\n' && cp != '\t' ? ' ' : (char)cp); return; }
+    if (cp > 0xA0 && cp <= 0xFF && font_glyph_index[cp] != 0xFFFF) { lay_latin1(L, cp); return; }
+    if (cp == 0x152 || cp == 0x153) { lay_char(L, cp == 0x152 ? 'O' : 'o'); lay_char(L, cp == 0x152 ? 'E' : 'e'); return; }   // OE, oe
     static const char *lat = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
     if (cp == 0xA0) { lay_char(L, ' '); return; }
     if (cp >= 0xC0 && cp <= 0xFF) { lay_char(L, lat[cp - 0xC0]); return; }
@@ -302,6 +358,16 @@ static const struct { const char *name; unsigned cp; } s_ent[] = {
     {"deg", 0xB0}, {"reg", 'R'}, {"trade", 'T'}, {"times", 'x'}, {"shy", 0xAD}, {"ensp", ' '}, {"emsp", ' '}, {"thinsp", ' '},
 };
 
+// The HTML names of U+00A0 .. U+00FF, in order.
+static const char *const s_latin1_ent[96] = {
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr",
+    "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml",
+    "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig",
+    "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml",
+    "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml",
+};
+
 // Decode text (entities, UTF-8) from s[0..n) into the layout.
 static void lay_text(lay_t *L, const char *s, int n)
 {
@@ -321,6 +387,10 @@ static void lay_text(lay_t *L, const char *s, int n)
                 for (int e = 0; e < (int)(sizeof(s_ent) / sizeof(s_ent[0])); e++) {
                     if ((int)strlen(s_ent[e].name) == k - j && !strncmp(s + j, s_ent[e].name, k - j)) { cp = s_ent[e].cp; ok = true; break; }
                 }
+                for (int e = 0; !ok && e < 96; e++) {
+                    if ((int)strlen(s_latin1_ent[e]) == k - j && !strncmp(s + j, s_latin1_ent[e], k - j)) { cp = 0xA0 + e; ok = true; }
+                }
+                if (!ok && k - j == 5 && !strncasecmp(s + j, "oelig", 5)) { cp = s[j] == 'O' ? 0x152 : 0x153; ok = true; }
                 j = k;
             }
             if (ok) { if (j < n && s[j] == ';') j++; lay_codepoint(L, cp); i = j; continue; }
@@ -379,6 +449,247 @@ static bool tag_in(const char *name, int n, const char *list)
         p = q + 1;
     }
     return false;
+}
+
+// ================================================================ Wayback helpers
+
+// Does this <img src> point to a PNG or JPEG picture we can show? (queries and fragments are ignored)
+static bool src_is_img(const char *s)
+{
+    if (!s || !s[0] || !strncasecmp(s, "data:", 5)) return false;
+    int n = 0;
+    while (s[n] && s[n] != '?' && s[n] != '#') n++;
+    return (n >= 4 && (!strncasecmp(s + n - 4, ".png", 4) || !strncasecmp(s + n - 4, ".jpg", 4) || !strncasecmp(s + n - 4, ".jpe", 4))) ||
+           (n >= 5 && !strncasecmp(s + n - 5, ".jpeg", 5));
+}
+
+// Parses "2005-06-15", "15.06.2005", "20050615", "2005-06", "2005" into YYYYMMDD.
+static bool wb_parse_date(const char *in, char *out)
+{
+    int g[4], gl[4], ng = 0;
+    const char *p = in;
+    while (*p && ng < 4) {
+        if (!isdigit((unsigned char)*p)) { p++; continue; }
+        int v = 0, l = 0;
+        while (isdigit((unsigned char)*p)) { if (l < 8) v = v * 10 + (*p - '0'); l++; p++; }
+        g[ng] = v; gl[ng] = l; ng++;
+    }
+    int y = 0, m = 1, d = 1;
+    if (ng == 1) {
+        if (gl[0] == 4) y = g[0];
+        else if (gl[0] == 6) { y = g[0] / 100; m = g[0] % 100; }
+        else if (gl[0] == 8) { y = g[0] / 10000; m = g[0] / 100 % 100; d = g[0] % 100; }
+        else return false;
+    } else if (ng == 2) {
+        if (gl[0] == 4) { y = g[0]; m = g[1]; }
+        else if (gl[1] == 4) { m = g[0]; y = g[1]; }
+        else return false;
+    } else if (ng == 3) {
+        if (gl[0] == 4) { y = g[0]; m = g[1]; d = g[2]; }
+        else if (gl[2] == 4) { d = g[0]; m = g[1]; y = g[2]; }
+        else return false;
+    } else return false;
+    if (y < 1996 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    snprintf(out, 9, "%04d%02d%02d", y, m, d);
+    return true;
+}
+
+// "20050615" or "20050615142200" -> "2005-06-15" / "2005-06-15 14:22"
+static void wb_fmt(const char *ts, char *out, int n)
+{
+    if (strlen(ts) >= 14) snprintf(out, n, "%.4s-%.2s-%.2s %.2s:%.2s", ts, ts + 4, ts + 6, ts + 8, ts + 10);
+    else snprintf(out, n, "%.4s-%.2s-%.2s", ts, ts + 4, ts + 6);
+}
+
+static bool wb_ask_date(browser_t *b)
+{
+    char buf[24];
+    wb_fmt(b->wb_date, buf, sizeof(buf));
+    for (;;) {
+        if (!inputbox(b->win, "Wayback Machine", "Date to visit (YYYY-MM-DD or DD.MM.YYYY):", buf, sizeof(buf))) return false;
+        char d[9];
+        if (wb_parse_date(buf, d)) { memcpy(b->wb_date, d, 9); return true; }
+        msgbox(b->win, "Wayback Machine", "That date is not valid. Years from 1996 to 2099 are accepted.", MB_WARN, MB_OK);
+    }
+}
+
+static void wb_change_date(browser_t *b)
+{
+    if (!wb_ask_date(b)) return;
+    if (!strncasecmp(b->url, "http", 4)) { char u[URL_MAX]; strlcpy(u, b->url, sizeof(u)); br_go(b, u, false); }
+    else br_set_status(b, "Date set: it applies to the next address you open");
+}
+
+// Wayback availability API: the capture closest to 'date' (YYYYMMDD). Fills ts (14 digits).
+static bool wb_closest(const char *url, const char *date, char *ts, volatile bool *cancel)
+{
+    char *enc = malloc(1500), *api = malloc(1800);
+    if (!enc || !api) { free(enc); free(api); return false; }
+    url_encode(url, enc, 1500);
+    snprintf(api, 1800, "https://archive.org/wayback/available?url=%s&timestamp=%s", enc, date);
+    char *body = NULL; int len = 0;
+    int st = net_fetch(api, &body, &len, NULL, 0, NULL, 0, 16 * 1024, cancel, NULL);
+    free(enc); free(api);
+    bool ok = false;
+    if (st == 200 && body) {
+        const char *c = strstr(body, "\"closest\"");
+        const char *t = c ? strstr(c, "\"timestamp\"") : NULL;
+        if (t) {
+            t += 11;
+            while (*t && !isdigit((unsigned char)*t)) t++;
+            int k = 0;
+            while (isdigit((unsigned char)t[k]) && k < 14) { ts[k] = t[k]; k++; }
+            ts[k] = 0;
+            ok = (k == 14);
+        }
+    }
+    free(body);
+    return ok;
+}
+
+// Simplifies an HTML page so that it needs little memory: drops the head (except the title), scripts,
+// styles, comments, images, frames and most attributes, collapses white space, and caps the size.
+// Returns a new PSRAM buffer, or NULL when there is no memory.
+static char *wb_simplify(const char *s, int n, bool cut_in, int *out_len)
+{
+    static const char *const skip_names[] = {"script", "style", "svg", "noscript", "iframe", "object", "canvas", "video", "audio", "template", "select", "applet"};
+    static const char *const keep = "br hr h1 h2 h3 h4 h5 h6 p div section article header footer nav main aside figure figcaption address center "
+                                    "table dl fieldset details summary tr dt caption td th dd b strong code tt kbd samp pre blockquote ul ol li";
+    int cap = n + n / 4 + 256;
+    int limit = (cap < WB_HTML_MAX ? cap : WB_HTML_MAX) - 160;     // room for the closing notice
+    char *o = heap_caps_malloc(cap + 1, MALLOC_CAP_SPIRAM);
+    if (!o) return NULL;
+    int w = 0, i = 0, pre = 0;
+    bool sp = true, in_head = false, in_title = false, in_a = false, cut = cut_in;
+    const char *skip = NULL;
+    char val[URL_MAX], val2[URL_MAX];
+#define PUT(c) do { if (w >= limit) { cut = true; goto done; } o[w++] = (c); } while (0)
+#define PUTS(str) do { for (const char *q_ = (str); *q_; q_++) PUT(*q_); } while (0)
+    while (i < n) {
+        if (s[i] != '<') {
+            int j = i;
+            while (j < n && s[j] != '<') j++;
+            if (!skip && (!in_head || in_title)) {
+                for (int k = i; k < j; k++) {
+                    unsigned char ch = s[k];
+                    if (pre) { PUT(ch); continue; }
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { if (!sp) { PUT(' '); sp = true; } }
+                    else { PUT(ch); sp = false; }
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (i + 3 < n && !strncmp(s + i, "<!--", 4)) {
+            const char *e = strstr(s + i + 4, "-->");
+            i = e ? (int)(e - s) + 3 : n;
+            continue;
+        }
+        int j = i + 1;
+        bool closing = j < n && s[j] == '/';
+        if (closing) j++;
+        if (j >= n || !(isalpha((unsigned char)s[j]) || s[j] == '!' || s[j] == '?')) { if (!skip && !in_head) PUT('<'); i++; continue; }
+        int k = j;
+        char q = 0;
+        while (k < n && (q || s[k] != '>')) {
+            if (q) { if (s[k] == q) q = 0; }
+            else if (s[k] == '"' || s[k] == '\'') q = s[k];
+            k++;
+            if (k - j > 4000) break;
+        }
+        int nl = 0;
+        while (j + nl < k && isalnum((unsigned char)s[j + nl])) nl++;
+        const char *tg = s + j;
+        int tn = k - j;
+        i = k < n ? k + 1 : n;
+        if (*tg == '!' || *tg == '?') continue;     // doctype, xml header
+
+        if (skip) { if (closing && tag_is(tg, nl, skip)) skip = NULL; continue; }
+        if (!closing) {
+            bool found = false;
+            for (int t = 0; t < (int)(sizeof(skip_names) / sizeof(skip_names[0])); t++)
+                if (tag_is(tg, nl, skip_names[t])) { found = true; if (!(k > j && s[k - 1] == '/')) skip = skip_names[t]; }
+            if (found) continue;
+        }
+        if (tag_is(tg, nl, "head")) { in_head = !closing; continue; }
+        if (tag_is(tg, nl, "title")) { in_title = !closing; PUTS(closing ? "</title>" : "<title>"); continue; }
+        if (in_head) {
+            if (closing || tag_in(tg, nl, "meta link base html")) continue;
+            in_head = false;        // a page without </head>: the body has begun
+        }
+        if (tag_in(tg, nl, keep)) {
+            if (tag_is(tg, nl, "pre")) { pre += closing ? -1 : 1; if (pre < 0) pre = 0; }
+            PUT('<'); if (closing) PUT('/');
+            for (int t = 0; t < nl; t++) PUT(tolower((unsigned char)tg[t]));
+            PUT('>');
+            sp = true;
+            continue;
+        }
+        if (tag_is(tg, nl, "a")) {
+            if (closing) { in_a = false; PUTS("</a>"); continue; }
+            in_a = true;
+            if (get_attr(tg, tn, "href", val, sizeof(val)) && val[0] && val[0] != '#' && !strchr(val, '"') &&
+                strncasecmp(val, "javascript:", 11) && strncasecmp(val, "data:", 5)) {
+                PUTS("<a href=\""); PUTS(val); PUTS("\">");
+            } else PUTS("<a>");
+            continue;
+        }
+        if (tag_is(tg, nl, "img") && !closing) {
+            get_attr(tg, tn, "alt", val, sizeof(val));
+            val2[0] = 0;
+            get_attr(tg, tn, "src", val2, sizeof(val2));
+            if (!src_is_img(val2) || strchr(val2, '"')) val2[0] = 0;
+            if (val[0] || in_a || val2[0]) {
+                val[60] = 0;
+                for (char *c = val; *c; c++) if (*c == '"' || *c == '<' || *c == '>') *c = '\'';
+                PUTS("<img alt=\""); PUTS(val); PUTS("\"");
+                if (val2[0]) {
+                    PUTS(" src=\""); PUTS(val2); PUTS("\"");
+                    // keep a numeric size: it tells the layout how much room the thumbnail takes
+                    char wv[12], hv[12];
+                    get_attr(tg, tn, "width", wv, sizeof(wv));
+                    get_attr(tg, tn, "height", hv, sizeof(hv));
+                    if (wv[0] && hv[0] && strspn(wv, "0123456789") == strlen(wv) && strspn(hv, "0123456789") == strlen(hv)) {
+                        PUTS(" width=\""); PUTS(wv); PUTS("\" height=\""); PUTS(hv); PUTS("\"");
+                    }
+                }
+                PUTS(">");
+            }
+            continue;
+        }
+        if (tag_is(tg, nl, "form")) {
+            if (closing) { PUTS("</form>"); continue; }
+            get_attr(tg, tn, "action", val, sizeof(val));
+            get_attr(tg, tn, "method", val2, sizeof(val2));
+            if (strchr(val, '"')) val[0] = 0;
+            PUTS("<form action=\""); PUTS(val); PUTS("\" method=\""); PUTS(strcasecmp(val2, "post") ? "get" : "post"); PUTS("\">");
+            continue;
+        }
+        if (tag_is(tg, nl, "input") && !closing) {
+            char type[16], name[64];
+            get_attr(tg, tn, "type", type, sizeof(type));
+            get_attr(tg, tn, "name", name, sizeof(name));
+            if (name[0] && !strchr(name, '"') && (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search") || !strcasecmp(type, "hidden"))) {
+                get_attr(tg, tn, "value", val, sizeof(val));
+                val[96] = 0;
+                if (strchr(val, '"')) val[0] = 0;
+                PUTS("<input type=\""); PUTS(type[0] ? type : "text"); PUTS("\" name=\""); PUTS(name); PUTS("\" value=\""); PUTS(val); PUTS("\">");
+            }
+            continue;
+        }
+        // every other tag (font, span, i, em, ...) carries nothing the browser shows: dropped
+    }
+done:
+    if (cut) {
+        const char *note = "<hr><p><b>[This page was shortened to fit in memory.]</b></p>";
+        memcpy(o + w, note, strlen(note));
+        w += strlen(note);
+    }
+    o[w] = 0;
+    *out_len = w;
+    return o;
+#undef PUT
+#undef PUTS
 }
 
 static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
@@ -452,8 +763,38 @@ static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
     if (tag_is(tag, nl, "img")) {
         lay_flush_word(L);
         if (closing) return;
-        char alt[80];
+        char alt[80], purl[URL_MAX] = "", wv[16] = "", hv[16] = "";
         get_attr(tag, n, "alt", alt, sizeof(alt));
+        int saved_link = L->link, idx = -1;
+        bool is_pic = get_attr(tag, n, "src", val, sizeof(val)) && src_is_img(val);
+        if (is_pic) url_resolve(b->url, val, purl, sizeof(purl));
+        if (is_pic && purl[0] && b->pics && L->img_n < TH_MAX) {
+            idx = L->img_n++;
+            thumb_t *t = &b->th[idx];
+            if (!t->url) {
+                t->url = heap_caps_malloc(strlen(purl) + 1, MALLOC_CAP_SPIRAM);
+                if (t->url) strcpy(t->url, purl);
+            }
+            if (idx + 1 > b->nth) b->nth = idx + 1;
+        }
+        if (idx >= 0 && b->th[idx].url && b->th[idx].state != TH_FAIL) {
+            // a thumbnail: the picture itself, small; a click enlarges it
+            int w, h;
+            if (b->th[idx].state == TH_READY) { w = b->th[idx].w; h = b->th[idx].h; }
+            else {
+                get_attr(tag, n, "width", wv, sizeof(wv));
+                get_attr(tag, n, "height", hv, sizeof(hv));
+                thumb_fit(strchr(wv, '%') ? 0 : atoi(wv), strchr(hv, '%') ? 0 : atoi(hv), &w, &h);
+            }
+            if (saved_link < 0) { char tl[16]; snprintf(tl, sizeof(tl), "thumb:%d", idx); L->link = link_add(b, tl); }
+            lay_thumb(L, w, h, idx);
+            L->space = true;
+            L->link = saved_link;
+            return;
+        }
+        // no thumbnail (pictures off, failed, or not a picture we know): a [text] placeholder; for a picture that is
+        // not inside a link, the placeholder opens the picture itself
+        if (saved_link < 0 && is_pic && purl[0]) L->link = link_add(b, purl);
         if (!alt[0]) { if (L->link < 0) return; strcpy(alt, "image"); }
         L->dim++;
         lay_char(L, '[');
@@ -462,6 +803,7 @@ static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
         lay_flush_word(L);
         L->dim--;
         L->space = true;
+        L->link = saved_link;
         return;
     }
     if (tag_is(tag, nl, "form")) {
@@ -586,27 +928,169 @@ static void br_clamp(browser_t *b)
     if (b->scroll < 0) b->scroll = 0;
 }
 
+// ================================================================ thumbnails
+
+// Every <img> of a page whose picture is a PNG or JPEG gets a box in the layout (the size its tag announces, or 100 x 100).
+// A worker task then fetches the pictures one after the other and decodes each to fit 100 x 100 (a JPEG is decoded
+// directly at 1/8, 1/4 or 1/2 of its size, so a big photo costs little memory); the page is laid out again, a few times a
+// second at most, as thumbnails arrive. A click on a thumbnail opens it enlarged (img_preview.c).
+typedef struct { int epoch, n; char *url[TH_MAX]; } thload_t;
+typedef struct { int epoch, idx, rc, w, h; uint8_t *px; } thres_t;
+
+static int s_th_epoch;                           // bumped when the pictures of the page change: older work is dropped
+static volatile bool s_th_cancel, s_th_running;
+
+static void thumbs_cancel(void) { s_th_epoch++; s_th_cancel = true; }
+
+static void thumbs_free(browser_t *b)
+{
+    thumbs_cancel();
+    for (int i = 0; i < TH_MAX; i++) { free(b->th[i].px); free(b->th[i].url); }
+    memset(b->th, 0, sizeof(b->th));
+    b->nth = 0; b->th_dirty = false; b->th_busy = false; b->th_done = b->th_total = 0;
+}
+
+// Where to load a picture from: in Wayback mode from the archive, as it was archived (the "im_" form).
+static void th_fetch_url(const browser_t *b, const char *url, char *out, int n)
+{
+    if (b->wb && (!strncasecmp(url, "http://", 7) || !strncasecmp(url, "https://", 8)))
+        snprintf(out, n, "https://web.archive.org/web/%sim_/%s", b->wb_ts[0] ? b->wb_ts : b->wb_date, url);
+    else strlcpy(out, url, n);
+}
+
+static void thumbs_reflow(browser_t *b)
+{
+    b->th_dirty = false;
+    b->th_reflow = os_uptime_ms();
+    if (!b->src || b->img) return;
+    int keep = b->scroll, fl = b->focus_link;
+    page_layout(b, view_w(b));
+    b->scroll = keep;
+    b->focus_link = fl < b->nlinks ? fl : -1;       // links are numbered the same way whatever the state of a thumbnail
+    br_clamp(b);
+    ui_invalidate(b->view);
+}
+
+static void thumb_done(void *arg)
+{
+    thres_t *r = arg;
+    browser_t *b = s_br;
+    if (!b || r->epoch != s_th_epoch || r->idx < 0 || r->idx >= TH_MAX) { if (r) { free(r->px); free(r); } return; }
+    thumb_t *t = &b->th[r->idx];
+    free(t->px);
+    t->px = NULL;
+    if (r->rc == 0) { t->px = r->px; t->w = (uint8_t)r->w; t->h = (uint8_t)r->h; t->state = TH_READY; }
+    else { free(r->px); t->state = TH_FAIL; }
+    b->th_done++;
+    b->th_dirty = true;
+    free(r);
+}
+
+static void thumbs_finished(void *arg)
+{
+    browser_t *b = s_br;
+    if (!b || (int)(intptr_t)arg != s_th_epoch) return;
+    b->th_busy = false;
+    for (int i = 0; i < b->nth; i++) if (b->th[i].state == TH_NONE && b->th[i].url) b->th[i].state = TH_FAIL;   // never answered
+    thumbs_reflow(b);
+    br_show_link(b);
+}
+
+static void thumb_task(void *arg)
+{
+    thload_t *J = arg;
+    while (s_th_running && J->epoch == s_th_epoch) vTaskDelay(pdMS_TO_TICKS(20));        // the previous batch aborts first
+    if (J->epoch == s_th_epoch) {
+        s_th_running = true;
+        s_th_cancel = false;
+        for (int i = 0; i < J->n && J->epoch == s_th_epoch && !s_th_cancel; i++) {
+            if (!J->url[i]) continue;
+            thres_t *r = calloc(1, sizeof(thres_t));
+            if (!r) break;
+            r->epoch = J->epoch; r->idx = i; r->rc = -100;
+            char *body = NULL;
+            int len = 0, st;
+            if (!strncmp(J->url[i], "file://", 7)) { body = fs_read_all(J->url[i] + 7, &len); st = body ? 200 : -2; }
+            else { char ctype[48]; st = net_fetch(J->url[i], &body, &len, ctype, sizeof(ctype), NULL, 0, TH_FETCH_MAX, &s_th_cancel, NULL); }
+            if (st >= 0 && st < 400 && body && len > 8) {
+                img_t im;
+                int rc = img_decode((uint8_t *)body, len, TH_SIZE, TH_SIZE, 0xFFFFFF, &im);
+                if (rc == IMG_OK) { r->px = im.px; r->w = im.w; r->h = im.h; r->rc = 0; } else r->rc = rc;
+            }
+            free(body);
+            if (s_th_cancel || J->epoch != s_th_epoch) { free(r->px); free(r); break; }
+            ev_call(thumb_done, r);
+            if (st == -1) break;                                                          // no network at all
+        }
+        s_th_running = false;
+        ev_call(thumbs_finished, (void *)(intptr_t)J->epoch);
+    }
+    for (int i = 0; i < J->n; i++) free(J->url[i]);
+    free(J);
+    vTaskDelete(NULL);
+}
+
+static void thumbs_start(browser_t *b)
+{
+    if (!b->pics || b->nth == 0) return;
+    thload_t *J = calloc(1, sizeof(thload_t));
+    if (!J) return;
+    s_th_epoch++;
+    s_th_cancel = true;                                // a batch still running for an older page stops
+    J->epoch = s_th_epoch;
+    int total = 0;
+    for (int i = 0; i < b->nth; i++) {
+        if (!b->th[i].url || b->th[i].state != TH_NONE) continue;
+        char u[URL_MAX];
+        th_fetch_url(b, b->th[i].url, u, sizeof(u));
+        J->url[i] = heap_caps_malloc(strlen(u) + 1, MALLOC_CAP_SPIRAM);
+        if (J->url[i]) { strcpy(J->url[i], u); total++; }
+        J->n = i + 1;
+    }
+    b->th_total = total; b->th_done = 0; b->th_busy = total > 0;
+    if (!total || xTaskCreatePinnedToCore(thumb_task, "thumbs", 8192, J, 2, NULL, SYS_CORE) != pdPASS) {
+        for (int i = 0; i < J->n; i++) free(J->url[i]);
+        free(J);
+        b->th_busy = false;
+    }
+}
+
+static void br_nav(const char *url) { if (s_br) br_go(s_br, url, true); }
+
+// link: the link around the thumbnail, or -1. The preview offers it as "Open link".
+static void thumb_preview(browser_t *b, int idx, int link)
+{
+    if (idx < 0 || idx >= TH_MAX || !b->th[idx].url) return;
+    const thumb_t *t = &b->th[idx];
+    char fu[URL_MAX];
+    th_fetch_url(b, t->url, fu, sizeof(fu));
+    const char *lk = NULL;
+    if (link >= 0 && link < b->nlinks && strncmp(b->links[link], "thumb:", 6) && strncmp(b->links[link], "form:", 5)) lk = b->links[link];
+    img_preview_open(fu, fs_basename(t->url), t->state == TH_READY ? t->px : NULL, t->w, t->h, t->url, lk, br_nav);
+}
+
 static int first_box_at(browser_t *b, int y)
 {
     int lo = 0, hi = b->nbox;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        if (b->boxes[mid].y + 28 < y) lo = mid + 1; else hi = mid;
+        if (b->boxes[mid].y + TH_SIZE + 4 < y) lo = mid + 1; else hi = mid;   // a thumbnail is 100 high
     }
     return lo;
 }
 
 static void big_text(gfx_t *g, int x, int y, const char *s, int n, uint8_t col)
 {
-    for (int i = 0; i < n; i++) {
-        unsigned c = (unsigned char)s[i];
-        int gi = (c < 32 || c > 126) ? '?' - 32 : (int)c - 32;
+    for (int i = 0; i < n; ) {
+        int b;
+        int gi = gfx_glyph(s, i, n, &b);
         for (int r = 0; r < FONT_UI_H; r++) {
             uint32_t bits = font_ui_rows[gi][r];
             bits |= bits >> 1;
             for (int k = 0; bits; k++, bits = (bits << 1) & 0xFFFF) if (bits & 0x8000) gfx_fill(g, x + k * 2, y + r * 2, 2, 2, col);
         }
         x += (font_ui_adv[gi] + 1) * 2;
+        i += b;
     }
 }
 
@@ -622,14 +1106,28 @@ static void view_paint(widget_t *w, gfx_t *g)
     gfx_save(g, &st);
     if (!gfx_clip(g, 2, 2, view_w(b), view_h(b))) { gfx_restore(g, &st); return; }
     int top = b->scroll, bottom = b->scroll + view_h(b);
+    if (b->img) {
+        int ry0 = top - MARGIN < 0 ? 0 : top - MARGIN, ry1 = bottom - MARGIN > b->img_h ? b->img_h : bottom - MARGIN;
+        int x0 = 2 + (view_w(b) > b->img_w ? (view_w(b) - b->img_w) / 2 : 0);
+        if (ry1 > ry0) gfx_blit(g, x0, 2 + MARGIN + ry0 - top, b->img_w, ry1 - ry0, b->img + (size_t)ry0 * b->img_w, b->img_w);
+        gfx_restore(g, &st);
+        return;
+    }
     bool foc = ui_focused(w);
     for (int i = first_box_at(b, top); i < b->nbox; i++) {
         box_t *x = &b->boxes[i];
-        if (x->y > bottom) break;
+        if (x->y > bottom + TH_SIZE) break;           // boxes of a line are not in order of y (a thumbnail is tall)
         int px = 2 + x->x, py = 2 + x->y - top;
         if (!gfx_visible(g, px, py, x->w, x->h)) continue;
         if (x->style & ST_HR) { gfx_hline(g, px, py + 3, x->w, C_DKGREY); gfx_hline(g, px, py + 4, x->w, C_GREY); continue; }
         bool sel = x->link >= 0 && x->link == b->focus_link;
+        if (x->style & ST_THUMB) {
+            const thumb_t *t = x->aux < TH_MAX ? &b->th[x->aux] : NULL;
+            if (t && t->state == TH_READY && t->px) gfx_blit(g, px + (x->w - t->w) / 2, py + (x->h - t->h) / 2, t->w, t->h, t->px, t->w);
+            else { gfx_fill(g, px, py, x->w, x->h, C_GREY); gfx_frame(g, px, py, x->w, x->h, C_DKGREY); }
+            if (x->link >= 0 && x->link == b->focus_link) gfx_dotted(g, px - 1, py - 1, x->w + 2, x->h + 2, foc ? C_BLACK : C_DKGREY);
+            continue;
+        }
         if (x->style & ST_FIELD) {
             gfx_fill(g, px, py, x->w, x->h, C_WHITE);
             ui_draw_sunken(g, px, py, x->w, x->h);
@@ -658,7 +1156,19 @@ static void br_show_link(browser_t *b)
 {
     if (b->focus_link >= 0 && b->focus_link < b->nlinks) {
         const char *u = b->links[b->focus_link];
-        br_set_status(b, !strncmp(u, "form:", 5) ? "Search box: press Enter to type" : u);
+        if (!strncmp(u, "thumb:", 6)) {
+            int i = atoi(u + 6);
+            char st[URL_MAX + 24];
+            snprintf(st, sizeof(st), "Click to enlarge: %s", i >= 0 && i < TH_MAX && b->th[i].url ? b->th[i].url : "");
+            br_set_status(b, st);
+        } else br_set_status(b, !strncmp(u, "form:", 5) ? "Search box: press Enter to type" : u);
+    } else if (b->img && !b->loading) {
+        br_set_status(b, b->img_info);
+    } else if (b->wb && !b->loading && b->wb_ts[0]) {
+        char a[24], c[24], t[96];
+        wb_fmt(b->wb_ts, a, sizeof(a)); wb_fmt(b->wb_date, c, sizeof(c));
+        snprintf(t, sizeof(t), "Archived copy of %s (you asked for %s)", a, c);
+        br_set_status(b, t);
     } else br_set_status(b, b->loading ? "Loading..." : "Done");
 }
 
@@ -682,6 +1192,7 @@ static void br_follow(browser_t *b, int link)
 {
     if (link < 0 || link >= b->nlinks) return;
     const char *u = b->links[link];
+    if (!strncmp(u, "thumb:", 6)) { thumb_preview(b, atoi(u + 6), -1); return; }
     if (!strncmp(u, "form:", 5)) {
         char q[96] = "", eq[200], url[URL_MAX];
         if (!inputbox(b->win, "Search", "Text to send:", q, sizeof(q)) || !q[0]) return;
@@ -757,14 +1268,25 @@ static void view_mouse(widget_t *w, int type, int x, int y, int btn, int clicks)
     }
     if (type != EV_MOUSE_DOWN && type != EV_MOUSE_MOVE) return;
     int dy = y - 2 + b->scroll, dx = x - 2;
-    int hit = -1;
-    for (int i = first_box_at(b, dy - 30); i < b->nbox; i++) {
+    int hit = -1, thumb_box = -1;
+    for (int i = first_box_at(b, dy - TH_SIZE - 4); i < b->nbox; i++) {
         box_t *bx = &b->boxes[i];
-        if (bx->y > dy) break;
-        if (bx->link >= 0 && dx >= bx->x && dx < bx->x + bx->w && dy >= bx->y && dy < bx->y + bx->h) hit = bx->link;
+        if (bx->y > dy + TH_SIZE + 4) break;
+        bool inside = dx >= bx->x && dx < bx->x + bx->w && dy >= bx->y && dy < bx->y + bx->h;
+        if (inside && (bx->style & ST_THUMB)) thumb_box = i;
+        if (bx->link >= 0 && inside) hit = bx->link;
     }
     if (type == EV_MOUSE_MOVE) {
         if (btn == 0 && hit != b->focus_link && hit >= 0) { b->focus_link = hit; br_show_link(b); ui_invalidate(w); }
+        return;
+    }
+    if (btn == BTN_LEFT && thumb_box >= 0) {
+        // a click enlarges the thumbnail; Ctrl or Shift + click follows the link around it, if there is one
+        int lk = b->boxes[thumb_box].link, idx = b->boxes[thumb_box].aux;
+        bool real = lk >= 0 && lk < b->nlinks && strncmp(b->links[lk], "thumb:", 6) != 0;
+        b->focus_link = lk;
+        if (real && (input_mods() & (MOD_CTRL | MOD_SHIFT))) br_follow(b, lk);
+        else { thumb_preview(b, idx, lk); ui_invalidate(w); }
         return;
     }
     if (btn == BTN_LEFT && hit >= 0) { b->focus_link = hit; br_follow(b, hit); }
@@ -795,17 +1317,33 @@ static const char s_home[] =
     "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li></ul>"
     "<hr><p>Network: open <b>Network</b> in the Bevel menu to join a Wi-Fi network.</p>";
 
+static const char s_home_wb[] =
+    "<title>Wayback</title><h1>Wayback Machine</h1>"
+    "<p>Every address you open is looked up in the Internet Archive: the page shown is the capture closest to the "
+    "date you chose.</p><ul>"
+    "<li><b>Date</b> button or <b>Ctrl+D</b>: choose another date (2005-06-15, 15.06.2005 or just 2005)</li>"
+    "<li><b>Ctrl+L</b> or <b>F6</b>: type an address (for example <code>yahoo.com</code>)</li>"
+    "<li>Links in a page open the capture closest to the same date</li>"
+    "<li><b>Back</b>, <b>Forward</b>, <b>Reload</b> and <b>Esc</b> work as in the Browser</li></ul>"
+    "<h3>To save memory</h3><p>Pages are simplified: no images, scripts, style sheets, frames or hidden header data, "
+    "and a very long page is cut. Archive lookups can be slow: wait for the page to load.</p>"
+    "<hr><p>Network: open <b>Network</b> in the Bevel menu to join a Wi-Fi network.</p>";
+
 static void br_set_page(browser_t *b, char *src, int len, bool plain)
 {
+    free(b->img); b->img = NULL;
+    thumbs_free(b);
     free(b->src);
     b->src = src; b->src_len = len; b->plain = plain;
     b->scroll = 0; b->focus_link = -1;
     page_layout(b, view_w(b));
     char t[140];
-    snprintf(t, sizeof(t), "%s - Browser", b->title[0] ? b->title : b->url);
+    if (b->wb) { char d[24]; wb_fmt(b->wb_ts[0] ? b->wb_ts : b->wb_date, d, sizeof(d)); snprintf(t, sizeof(t), "%s - Wayback %s", b->title[0] ? b->title : b->url, d); }
+    else snprintf(t, sizeof(t), "%s - Browser", b->title[0] ? b->title : b->url);
     wm_set_title(b->win, t);
     ui_textfield_set(b->url_f, b->url);
     ui_invalidate(b->view);
+    thumbs_start(b);
 }
 
 static void br_error_page(browser_t *b, const char *msg)
@@ -817,7 +1355,36 @@ static void br_error_page(browser_t *b, const char *msg)
     br_set_page(b, h, n, false);
 }
 
-typedef struct { int gen; char url[URL_MAX], final_url[URL_MAX], ctype[64]; char *body; int len, status; } load_t;
+// A PNG or JPEG picture instead of a page: reduced to the width of the window, then shown like a page that scrolls.
+static void br_show_image(browser_t *b, char *body, int len)
+{
+    int mw = view_w(b) - 2 * MARGIN;
+    if (mw < 64) mw = 64;
+    int mh = 2500000 / mw;          // keeps the decoded picture under ~2.5 MB
+    if (mh > 4000) mh = 4000;
+    img_t im;
+    thumbs_free(b);
+    int r = img_decode((uint8_t *)body, len, mw, mh, 0xFFFFFF, &im);
+    free(body);
+    if (r != IMG_OK) { br_error_page(b, img_error_text(r)); return; }
+    free(b->img);
+    free(b->src); b->src = NULL; b->src_len = 0;
+    page_free_layout(b);
+    b->img = im.px; b->img_w = im.w; b->img_h = im.h;
+    b->doc_h = im.h + 2 * MARGIN;
+    b->scroll = 0; b->focus_link = -1; b->laid_w = view_w(b);
+    snprintf(b->title, sizeof(b->title), "%s", fs_basename(b->url));
+    if (im.w != im.src_w) snprintf(b->img_info, sizeof(b->img_info), "Picture %d x %d, shown at %d x %d%s", im.src_w, im.src_h, im.w, im.h, im.truncated ? " (file incomplete)" : "");
+    else snprintf(b->img_info, sizeof(b->img_info), "Picture %d x %d%s", im.src_w, im.src_h, im.truncated ? " (file incomplete)" : "");
+    char t[140];
+    snprintf(t, sizeof(t), "%s - %s", b->title, b->wb ? "Wayback" : "Browser");
+    wm_set_title(b->win, t);
+    ui_textfield_set(b->url_f, b->url);
+    ui_invalidate(b->view);
+}
+
+typedef struct { int gen; char url[URL_MAX], final_url[URL_MAX], ctype[64]; char *body; int len, status;
+                 bool wb; char wb_date[9], wb_ts[15]; } load_t;
 
 static void br_update_buttons(browser_t *b)
 {
@@ -841,17 +1408,39 @@ static void load_done(void *arg)
             free(b->hist[b->hpos]);
             b->hist[b->hpos] = strdup(b->url);
         }
+        if (l->wb) strlcpy(b->wb_ts, l->wb_ts, sizeof(b->wb_ts));
+        if (l->status < 400 && l->body && l->len > 8 && img_is_image((uint8_t *)l->body, l->len)) {
+            br_show_image(b, l->body, l->len);
+            l->body = NULL;
+            free(l);
+            br_update_buttons(b);
+            br_show_link(b);
+            return;
+        }
         bool is_text = !strncasecmp(l->ctype, "text/plain", 10);
         bool is_html = !l->ctype[0] || !strncasecmp(l->ctype, "text/html", 9) || !strncasecmp(l->ctype, "application/xhtml", 17);
         if (is_text || is_html) {
-            if (l->status >= 400 && l->len < 20) {
+            if (l->wb && l->status >= 400) {
+                char m[160];
+                if (l->status == 404) snprintf(m, sizeof(m), "The Wayback Machine has no copy of this address.");
+                else snprintf(m, sizeof(m), "The Wayback Machine answered with error %d. Try again in a moment.", l->status);
+                br_error_page(b, m);
+            } else if (l->status >= 400 && l->len < 20) {
                 char m[80];
                 snprintf(m, sizeof(m), "The server answered with error %d.", l->status);
                 br_error_page(b, m);
-            } else { br_set_page(b, l->body, l->len, is_text); l->body = NULL; }
+            } else {
+                if (l->wb && is_html && l->len > 0) {
+                    int n2 = 0;
+                    char *simple = wb_simplify(l->body, l->len, l->len > WB_FETCH_MAX - 6000, &n2);
+                    if (simple) { free(l->body); l->body = simple; l->len = n2; }
+                }
+                br_set_page(b, l->body, l->len, is_text); l->body = NULL;
+            }
         } else {
-            char m[160];
-            snprintf(m, sizeof(m), "This is not a text page (it is \"%.60s\", %d KB). The browser shows text pages only.", l->ctype, l->len / 1024);
+            char m[200];
+            if (!strncasecmp(l->ctype, "image/", 6)) snprintf(m, sizeof(m), "%s (this one is \"%.40s\", %d KB).", img_error_text(IMG_E_FORMAT), l->ctype, l->len / 1024);
+            else snprintf(m, sizeof(m), "This is not a text page (it is \"%.60s\", %d KB). The browser shows text pages and PNG or JPEG pictures only.", l->ctype, l->len / 1024);
             br_error_page(b, m);
         }
     }
@@ -872,6 +1461,36 @@ static void load_task(void *arg)
         if (st.state != NET_CONNECTING || (b && b->cancel)) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
+    if (l->wb && (!strncasecmp(l->url, "http://", 7) || !strncasecmp(l->url, "https://", 8))) {
+        // Wayback: find the capture closest to the wanted date. If the lookup fails, ask the Archive for the
+        // wanted date directly: it redirects to the closest capture by itself. "id_" gives the page as it was
+        // archived, without the Wayback toolbar and without rewritten links.
+        char ts[15] = "";
+        wb_closest(l->url, l->wb_date, ts, b ? &b->cancel : NULL);
+        char *snap = malloc(URL_MAX + 64);
+        if (!snap) l->status = -5;
+        else {
+            snprintf(snap, URL_MAX + 64, "https://web.archive.org/web/%sid_/%s", ts[0] ? ts : l->wb_date, l->url);
+            l->status = net_fetch_soft(snap, &l->body, &l->len, l->ctype, sizeof(l->ctype), l->final_url, sizeof(l->final_url),
+                                       WB_FETCH_MAX, b ? &b->cancel : NULL, b ? &b->progress : NULL);
+            free(snap);
+        }
+        // which capture answered, and what is the address behind it
+        char orig[URL_MAX];
+        strlcpy(orig, l->url, sizeof(orig));
+        const char *f = strstr(l->final_url, "/web/");
+        if (f) {
+            f += 5;
+            int d = 0;
+            while (isdigit((unsigned char)f[d]) && d < 14) d++;
+            if (d == 14) { memcpy(l->wb_ts, f, 14); l->wb_ts[14] = 0; }
+            f += d;
+            if (f[0] && f[1] == 'd' && f[2] == '_') f += 3;         // "id_"
+            if (*f == '/') f++;
+            if (strstr(f, "://")) strlcpy(orig, f, sizeof(orig));
+        }
+        strlcpy(l->final_url, orig, sizeof(l->final_url));
+    } else
     l->status = net_fetch(l->url, &l->body, &l->len, l->ctype, sizeof(l->ctype), l->final_url, sizeof(l->final_url), MAX_PAGE,
                           b ? &b->cancel : NULL, b ? &b->progress : NULL);
     ev_call(load_done, l);
@@ -894,7 +1513,10 @@ static void br_go(browser_t *b, const char *url_in, bool push)
     for (char *c = url; *c; c++) if (*c == ' ') *c = '+';
 
     b->cancel = true;       // any load in flight is abandoned
+    thumbs_cancel();
+    b->th_busy = false;
     b->gen++;
+    b->wb_ts[0] = 0;
     if (b->loading) { b->loading = false; wm_busy(false); }
     strlcpy(b->url, url, sizeof(b->url));
     if (push) {
@@ -908,12 +1530,15 @@ static void br_go(browser_t *b, const char *url_in, bool push)
     ui_focus(b->view);
 
     if (!strncmp(url, "about:", 6)) {
-        char *h = heap_caps_malloc(sizeof(s_home), MALLOC_CAP_SPIRAM);
-        if (h) { memcpy(h, s_home, sizeof(s_home)); br_set_page(b, h, sizeof(s_home) - 1, false); }
+        const char *hp = b->wb ? s_home_wb : s_home;
+        int hn = b->wb ? (int)sizeof(s_home_wb) : (int)sizeof(s_home);
+        char *h = heap_caps_malloc(hn, MALLOC_CAP_SPIRAM);
+        if (h) { memcpy(h, hp, hn); br_set_page(b, h, hn - 1, false); }
     } else if (!strncmp(url, "file://", 7)) {
         int n = 0;
         char *body = fs_read_all(url + 7, &n);
         if (!body) br_error_page(b, "There is no such file on the drive.");
+        else if (n > 8 && img_is_image((uint8_t *)body, n)) br_show_image(b, body, n);
         else {
             const char *ext = fs_ext(url);
             br_set_page(b, body, n, !(!strcasecmp(ext, "htm") || !strcasecmp(ext, "html")));
@@ -928,6 +1553,8 @@ static void br_go(browser_t *b, const char *url_in, bool push)
             br_error_page(b, net_error_text(-1));
         } else {
             l->gen = b->gen;
+            l->wb = b->wb;
+            memcpy(l->wb_date, b->wb_date, sizeof(l->wb_date));
             strlcpy(l->url, url, sizeof(l->url));
             b->cancel = false; b->progress = 0; b->loading = true;
             wm_busy(true);
@@ -943,6 +1570,13 @@ static void br_go(browser_t *b, const char *url_in, bool push)
 
 static void br_stop(browser_t *b)
 {
+    if (b->th_busy) {                                  // pictures still coming: stop them, the boxes become [text]
+        thumbs_cancel();
+        b->th_busy = false;
+        for (int i = 0; i < b->nth; i++) if (b->th[i].state == TH_NONE && b->th[i].url) b->th[i].state = TH_FAIL;
+        thumbs_reflow(b);
+        if (!b->loading) { br_set_status(b, "Stopped"); return; }
+    }
     if (!b->loading) return;
     b->cancel = true; b->gen++; b->loading = false;
     wm_busy(false);
@@ -956,14 +1590,14 @@ static void br_reload(browser_t *b) { if (b->loading) br_stop(b); else { char u[
 
 // ================================================================ window
 
-enum { BC_OPEN = 1, BC_HOME, BC_BACK, BC_FWD, BC_RELOAD, BC_STOP, BC_NETWORK, BC_CLOSE, BC_SOURCE, BC_BM = 100 };
+enum { BC_PICS = 200, BC_OPEN = 1, BC_HOME, BC_BACK, BC_FWD, BC_RELOAD, BC_STOP, BC_NETWORK, BC_CLOSE, BC_SOURCE, BC_DATE, BC_BM = 100 };
 static const char *const s_bm_urls[] = {"http://frogfind.com/", "https://text.npr.org/", "https://lite.cnn.com/", "http://wttr.in/?0AT",
     "https://en.m.wikipedia.org/wiki/Special:Random", "http://info.cern.ch/hypertext/WWW/TheProject.html"};
 
 static void on_back(widget_t *w, int c) { br_back(w->win->user); }
 static void on_fwd(widget_t *w, int c) { br_forward(w->win->user); }
 static void on_reload(widget_t *w, int c) { br_reload(w->win->user); }
-static void on_home(widget_t *w, int c) { br_go(w->win->user, "about:home", true); }
+static void on_home(widget_t *w, int c) { browser_t *b = w->win->user; if (b->wb) wb_change_date(b); else br_go(b, "about:home", true); }
 static void on_go(widget_t *w, int c) { browser_t *b = w->win->user; char u[URL_MAX]; strlcpy(u, ui_textfield_get(b->url_f), sizeof(u)); br_go(b, u, true); }
 
 static void br_command(window_t *w, int cmd)
@@ -976,8 +1610,22 @@ static void br_command(window_t *w, int cmd)
     case BC_FWD: br_forward(b); break;
     case BC_RELOAD: br_reload(b); break;
     case BC_STOP: br_stop(b); break;
+    case BC_PICS:
+        b->pics = !b->pics;
+        thumbs_free(b);
+        if (b->src && !b->img) {
+            int keep = b->scroll;
+            page_layout(b, view_w(b));
+            b->scroll = keep; b->focus_link = -1;
+            br_clamp(b);
+            thumbs_start(b);
+            ui_invalidate(b->view);
+        }
+        br_show_link(b);
+        break;
     case BC_NETWORK: app_network(NULL); break;
     case BC_CLOSE: wm_close(w); break;
+    case BC_DATE: if (b->wb) wb_change_date(b); break;
     case BC_SOURCE:
         if (b->src) {
             FILE *f = fopen(DISK_ROOT "/Documents/page-source.txt", "wb");
@@ -994,7 +1642,8 @@ static int br_menu_state(window_t *w, int cmd)
     browser_t *b = w->user;
     if (cmd == BC_BACK) return b->hpos > 0 ? 0 : MI_DISABLED;
     if (cmd == BC_FWD) return b->hpos < b->hlen - 1 ? 0 : MI_DISABLED;
-    if (cmd == BC_STOP) return b->loading ? 0 : MI_DISABLED;
+    if (cmd == BC_STOP) return b->loading || b->th_busy ? 0 : MI_DISABLED;
+    if (cmd == BC_PICS) return b->pics ? MI_CHECKED : 0;
     return 0;
 }
 
@@ -1004,13 +1653,14 @@ static bool br_key(window_t *w, const event_t *e)
     bool ctrl = e->mods & MOD_CTRL, alt = e->mods & MOD_ALT;
     if (ctrl && !alt && e->key == K_L) { br_command(w, BC_OPEN); return true; }
     if (!ctrl && !alt && e->key == K_F6) { br_command(w, BC_OPEN); return true; }
+    if (ctrl && !alt && e->key == K_D && b->wb) { wb_change_date(b); return true; }
     if (!ctrl && !alt && e->key == K_F5) { br_reload(b); return true; }
     if (ctrl && !alt && e->key == K_R) { br_reload(b); return true; }
     if (alt && !ctrl && e->key == K_LEFT) { br_back(b); return true; }
     if (alt && !ctrl && e->key == K_RIGHT) { br_forward(b); return true; }
     if (alt && !ctrl && e->key == K_HOME) { br_go(b, "about:home", true); return true; }
     if (!ctrl && !alt && e->key == K_ESC) {
-        if (b->loading) { br_stop(b); return true; }
+        if (b->loading || b->th_busy) { br_stop(b); return true; }
         if (w->focus == b->url_f) { ui_textfield_set(b->url_f, b->url); ui_focus(b->view); return true; }
         return true;    // Esc never closes the browser
     }
@@ -1040,7 +1690,16 @@ static void br_resize(window_t *w)
 static void br_tick(void *arg)
 {
     browser_t *b = s_br;
-    if (!b || !b->loading) return;
+    if (!b) return;
+    if (b->th_dirty && os_uptime_ms() - b->th_reflow >= 700) thumbs_reflow(b);       // thumbnails arrived: lay out again
+    if (!b->loading) {
+        if (b->th_busy && b->focus_link < 0) {
+            char t[48];
+            snprintf(t, sizeof(t), "Loading pictures... %d of %d", b->th_done, b->th_total);
+            br_set_status(b, t);
+        }
+        return;
+    }
     char s[64];
     if (b->progress) snprintf(s, sizeof(s), "Loading... %d KB", b->progress / 1024 + 1);
     else snprintf(s, sizeof(s), "Contacting the server...");
@@ -1053,8 +1712,9 @@ static void br_destroy(window_t *w)
     b->cancel = true;
     if (b->loading) wm_busy(false);
     timer_del(b->timer);
+    thumbs_free(b);
     page_free_layout(b);
-    free(b->links); free(b->boxes); free(b->text); free(b->src);
+    free(b->links); free(b->boxes); free(b->text); free(b->src); free(b->img);
     for (int i = 0; i < HIST_MAX; i++) free(b->hist[i]);
     s_br = NULL;
     free(b);
@@ -1065,6 +1725,7 @@ static const menu_item_t bm_file[] = {
     {"&Reload\tF5", BC_RELOAD, NULL, NULL, 0},
     {"&Stop\tEsc", BC_STOP, NULL, NULL, 0},
     {"-", 0, NULL, NULL, 0},
+    {"Show &pictures", BC_PICS, NULL, NULL, 0},
     {"&View page source", BC_SOURCE, NULL, &icon16_text, 0},
     {"&Network...", BC_NETWORK, NULL, &icon16_computer, 0},
     {"-", 0, NULL, NULL, 0},
@@ -1087,22 +1748,60 @@ static const menu_item_t bm_marks[] = {
     {NULL, 0, NULL, NULL, 0},
 };
 static const menu_item_t bm_bar[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
+static const menu_item_t bm_wayback[] = {
+    {"Change &date...\tCtrl+D", BC_DATE, NULL, NULL, 0},
+    {NULL, 0, NULL, NULL, 0},
+};
+static const menu_item_t bm_bar_wb[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Wayback", 0, bm_wayback, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
 
-void app_browser(const char *arg)
+static void wb_set_mode(browser_t *b, bool wb)
 {
-    if (s_br) { wm_activate(s_br->win); if (arg && arg[0]) br_go(s_br, arg, true); return; }
+    b->wb = wb;
+    b->win->icon = wb ? &icon16_app : &icon16_firefox;
+    ui_set_text(b->b_home, wb ? "&Date" : "&Home");
+    wm_set_menubar(b->win, wb ? bm_bar_wb : bm_bar);
+}
+
+// Wayback start: ask for the date, then for the address, and load it.
+static void wb_start(browser_t *b, const char *arg)
+{
+    wb_ask_date(b);
+    char addr[URL_MAX] = "";
+    if (arg && arg[0]) strlcpy(addr, arg, sizeof(addr));
+    else {
+        strlcpy(addr, "www.yahoo.com", sizeof(addr));
+        if (!inputbox(b->win, "Wayback Machine", "Address to visit:", addr, sizeof(addr))) addr[0] = 0;
+    }
+    br_go(b, addr[0] ? addr : "about:home", true);
+}
+
+static void browser_open(const char *arg, bool wb)
+{
+    if (s_br) {
+        wm_activate(s_br->win);
+        if (s_br->wb != wb) {
+            wb_set_mode(s_br, wb);
+            if (wb) { wb_start(s_br, arg); return; }
+            br_go(s_br, (arg && arg[0]) ? arg : "about:home", true);
+            return;
+        }
+        if (arg && arg[0]) br_go(s_br, arg, true);
+        return;
+    }
     browser_t *b = calloc(1, sizeof(browser_t));
-    window_t *w = wm_create("Browser", 600, 400, WIN_RESIZABLE);
-    w->icon = &icon16_app;
+    window_t *w = wm_create(wb ? "Wayback" : "Browser", 600, 400, WIN_RESIZABLE);
+    w->icon = wb ? &icon16_app : &icon16_firefox;
     w->user = b;
     b->win = w;
     b->focus_link = -1;
+    strcpy(b->wb_date, "20050101");
     s_br = b;
-    wm_set_menubar(w, bm_bar);
+    wm_set_menubar(w, wb ? bm_bar_wb : bm_bar);
     b->b_back = ui_button(w, 4, 3, 48, 24, "&Back", on_back);
     b->b_fwd = ui_button(w, 54, 3, 56, 24, "For&ward", on_fwd);
     b->b_reload = ui_button(w, 112, 3, 50, 24, "&Reload", on_reload);
-    b->b_home = ui_button(w, 164, 3, 46, 24, "&Home", on_home);
+    b->b_home = ui_button(w, 164, 3, 46, 24, wb ? "&Date" : "&Home", on_home);
+    b->wb = wb;
     b->url_f = ui_textfield(w, 218, 5, 376, "", URL_MAX - 1);
     b->view = ui_canvas(w, 2, 30, 596, 350, &view_ops, true);
     b->view->flags |= WF_WANT_TAB | WF_WANT_ENTER;
@@ -1115,8 +1814,13 @@ void app_browser(const char *arg)
     w->on_destroy = br_destroy;
     w->min_w = 360; w->min_h = 200;
     w->focus = b->view;
+    b->pics = true;
     b->timer = timer_add(300, true, br_tick, NULL);
     wm_show(w);
     net_boot();
-    br_go(b, (arg && arg[0]) ? arg : "about:home", true);
+    if (wb) wb_start(b, arg);
+    else br_go(b, (arg && arg[0]) ? arg : "about:home", true);
 }
+
+void app_browser(const char *arg) { browser_open(arg, false); }
+void app_wayback(const char *arg) { browser_open(arg, true); }

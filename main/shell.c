@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include "wm.h"
 #include "comp.h"
+#include "clock.h"
 #include "os.h"
 #include "apps.h"
 #include "esp_system.h"
@@ -44,7 +45,7 @@ static bool s_gui_clean;
 
 bool shell_has_focus(void) { return s_focus != SF_NONE && !wm_active(); }
 
-static void inval_taskbar(void) { comp_invalidate(0, DESK_H, VGA_W, TASKBAR_H); }
+static void inval_taskbar(void) { comp_invalidate(0, DESK_H, SCR_W, TASKBAR_H); }
 
 static void desk_cell(int i, rect_t *r)
 {
@@ -116,7 +117,7 @@ void shell_windows_changed(void)
 
 static void task_btn_rect(int i, rect_t *r)
 {
-    int avail = VGA_W - TB_BTN_X - CLOCK_W - 8;
+    int avail = SCR_W - TB_BTN_X - CLOCK_W - 8;
     int bw = s_ntasks ? avail / s_ntasks : 0;
     if (bw > 150) bw = 150;
     *r = rect_make(TB_BTN_X + i * bw, DESK_H + 4, bw - 3, TASKBAR_H - 6);
@@ -126,7 +127,7 @@ static void task_btn_rect(int i, rect_t *r)
 
 void shell_paint_desktop(gfx_t *g, const rect_t *area)
 {
-    gfx_fill(g, 0, 0, VGA_W, DESK_H, shell_desktop_color);
+    gfx_fill(g, 0, 0, SCR_W, DESK_H, shell_desktop_color);
     for (int i = 0; i < s_desk_n; i++) {
         rect_t r;
         desk_cell(i, &r);
@@ -151,15 +152,16 @@ void shell_paint_desktop(gfx_t *g, const rect_t *area)
 
 static void fmt_clock(char *buf, int n)
 {
+    if (clock_valid()) { clock_format(buf, n, true); return; }     // the real time once the network has given it
     uint32_t s = os_uptime_ms() / 1000;
     snprintf(buf, n, "%u:%02u:%02u", (unsigned)(s / 3600), (unsigned)(s / 60 % 60), (unsigned)(s % 60));
 }
 
 void shell_paint_taskbar(gfx_t *g, const rect_t *area)
 {
-    gfx_fill(g, 0, DESK_H, VGA_W, TASKBAR_H, C_FACE);
-    gfx_hline(g, 0, DESK_H, VGA_W, C_FACE);
-    gfx_hline(g, 0, DESK_H + 1, VGA_W, C_HILIGHT);
+    gfx_fill(g, 0, DESK_H, SCR_W, TASKBAR_H, C_FACE);
+    gfx_hline(g, 0, DESK_H, SCR_W, C_FACE);
+    gfx_hline(g, 0, DESK_H + 1, SCR_W, C_HILIGHT);
     bool tb_focus = s_focus == SF_TASKBAR && !wm_active() && !menu_is_open();
     // menu button
     int by = DESK_H + 4, bh = TASKBAR_H - 6;
@@ -189,7 +191,7 @@ void shell_paint_taskbar(gfx_t *g, const rect_t *area)
         if (tb_focus && s_tb_sel == i + 1) gfx_dotted(g, r.x + 3, r.y + 3, r.w - 6, r.h - 6, C_BLACK);
     }
     // clock (uptime: there is no real-time clock on the board)
-    int cx = VGA_W - CLOCK_W - 3;
+    int cx = SCR_W - CLOCK_W - 3;
     gfx_bevel(g, cx, by, CLOCK_W, bh, C_SHADOW, C_HILIGHT);
     char buf[16];
     fmt_clock(buf, sizeof(buf));
@@ -200,7 +202,7 @@ void shell_paint_overlay(gfx_t *g, const rect_t *area)
 {
     if (!s_switching) return;
     int w = 300, h = 34 + s_sw_n * 22;
-    int x = (VGA_W - w) / 2, y = (DESK_H - h) / 2;
+    int x = (SCR_W - w) / 2, y = (DESK_H - h) / 2;
     gfx_fill(g, x, y, w, h, C_FACE);
     ui_draw_raised(g, x, y, w, h);
     gfx_text(g, x + 10, y + 8, "Switch to", -1, FONT_UI_BOLD, C_TEXT);
@@ -220,7 +222,7 @@ void shell_paint_overlay(gfx_t *g, const rect_t *area)
 static void inval_switcher(void)
 {
     int w = 300, h = 34 + s_sw_n * 22;
-    comp_invalidate((VGA_W - w) / 2, (DESK_H - h) / 2, w, h);
+    comp_invalidate((SCR_W - w) / 2, (DESK_H - h) / 2, w, h);
 }
 
 // ---------------------------------------------------------------- main menu
@@ -241,25 +243,50 @@ static void start_cb(void *ctx, int cmd)
     else if (cmd >= CMD_APP_BASE) app_launch(cmd - CMD_APP_BASE, NULL);
 }
 
+// Start menu: Programs holds one folder per kind of application; Files, Settings, System and Help stay at the top.
+#define NCAT 6
+#define CAT_MAX 40
+static const char *const k_cat_name[NCAT] = {"&Office", "&Internet", "&Multimedia", "&Utilities", "&Games", "O&ther programs"};
+static menu_item_t s_cat_items[NCAT][CAT_MAX + 2];
+
+// folder of a built-in application by name; -1 = stays at the top of the menu
+static int app_cat(const char *n)
+{
+    if (!strcmp(n, "Files") || !strcmp(n, "Settings") || !strcmp(n, "System") || !strcmp(n, "Help")) return -1;
+    if (!strcmp(n, "Editor") || !strcmp(n, "Write") || !strcmp(n, "Sheet")) return 0;
+    if (!strcmp(n, "Browser") || !strcmp(n, "Wayback") || !strcmp(n, "Network") || !strcmp(n, "FTP")) return 1;
+    if (!strcmp(n, "WebPicture") || !strcmp(n, "Video") || !strcmp(n, "Viewer")) return 2;
+    return 3;
+}
+
 void shell_open_start_menu(void)
 {
     if (s_start_open && menu_is_open()) { menu_close_all(); return; }
-    int n = 0, p = 0;
+    int n = 0, cnt[NCAT] = {0};
     for (int i = 0; i < os_app_count; i++) {
         if (os_apps[i].flags & APP_HIDDEN) continue;
-        menu_item_t it = {os_apps[i].menu_label, CMD_APP_BASE + i, NULL, os_apps[i].icon16, 0};
-        if (os_apps[i].flags & APP_IN_PROGRAMS) s_prog_items[p++] = it;
+        int c = app_cat(os_apps[i].name);
+        if (c >= 0 && cnt[c] < CAT_MAX)
+            s_cat_items[c][cnt[c]++] = (menu_item_t){os_apps[i].menu_label, CMD_APP_BASE + i, NULL, os_apps[i].icon16, 0};
     }
     int nsd = app_sd_count();
-    if (nsd && p < 38) s_prog_items[p++] = (menu_item_t){"-", 0, NULL, NULL, 0};
-    for (int i = 0; i < nsd && p < 39; i++) {
-        s_prog_items[p++] = (menu_item_t){app_sd_name(i), CMD_SD_APP_BASE + i, NULL, app_sd_is_game(i) ? &icon16_game : &icon16_app, 0};
+    for (int i = 0; i < nsd; i++) {
+        bool game = app_sd_is_game(i);
+        int c = game ? 4 : 5;
+        if (cnt[c] < CAT_MAX)
+            s_cat_items[c][cnt[c]++] = (menu_item_t){app_sd_name(i), CMD_SD_APP_BASE + i, NULL, game ? &icon16_game : &icon16_app, 0};
+    }
+    int p = 0;
+    for (int c = 0; c < NCAT; c++) {
+        if (!cnt[c]) continue;
+        s_cat_items[c][cnt[c]] = (menu_item_t){NULL, 0, NULL, NULL, 0};
+        s_prog_items[p++] = (menu_item_t){k_cat_name[c], 0, s_cat_items[c], &icon16_folder, 0};
     }
     s_prog_items[p] = (menu_item_t){NULL, 0, NULL, NULL, 0};
     s_start_items[n++] = (menu_item_t){"&Programs", 0, s_prog_items, &icon16_app, 0};
     s_start_items[n++] = (menu_item_t){"-", 0, NULL, NULL, 0};
     for (int i = 0; i < os_app_count; i++) {
-        if (os_apps[i].flags & (APP_HIDDEN | APP_IN_PROGRAMS)) continue;
+        if ((os_apps[i].flags & APP_HIDDEN) || app_cat(os_apps[i].name) >= 0) continue;
         s_start_items[n++] = (menu_item_t){os_apps[i].menu_label, CMD_APP_BASE + i, NULL, os_apps[i].icon16, 0};
     }
     s_start_items[n++] = (menu_item_t){"-", 0, NULL, NULL, 0};
@@ -277,13 +304,13 @@ static void halt_screen(void)
     uint8_t *fb = vga_fb();
     gfx_t g;
     vga_cursor_show(false);
-    gfx_init(&g, fb, VGA_W, 0, 0, VGA_W, VGA_H);
-    gfx_fill(&g, 0, 0, VGA_W, VGA_H, C_BLACK);
+    gfx_init(&g, fb, VGA_W, 0, 0, SCR_W, SCR_H);
+    gfx_fill(&g, 0, 0, SCR_W, SCR_H, C_BLACK);
     const char *m1 = OS_NAME " has shut down.";
     const char *m2 = "It is safe to unplug it. Press any key to start again.";
-    gfx_bitmap(&g, (VGA_W - 32) / 2, 180, &icon32_logo);
-    gfx_text(&g, (VGA_W - gfx_text_w(m1, -1, FONT_UI_BOLD)) / 2, 226, m1, -1, FONT_UI_BOLD, C_ORANGE);
-    gfx_text(&g, (VGA_W - gfx_text_w(m2, -1, FONT_UI)) / 2, 246, m2, -1, FONT_UI, C_GREY);
+    gfx_bitmap(&g, (SCR_W - 32) / 2, SCR_H / 2 - 60, &icon32_logo);
+    gfx_text(&g, (SCR_W - gfx_text_w(m1, -1, FONT_UI_BOLD)) / 2, SCR_H / 2 - 14, m1, -1, FONT_UI_BOLD, C_ORANGE);
+    gfx_text(&g, (SCR_W - gfx_text_w(m2, -1, FONT_UI)) / 2, SCR_H / 2 + 6, m2, -1, FONT_UI, C_GREY);
 }
 
 static void sd_btn(widget_t *w, int code) { wm_end_modal(w->win, w->id); }
@@ -522,7 +549,7 @@ void shell_mouse(int type, int x, int y, int btn, int clicks)
 
 static void clock_tick(void *arg)
 {
-    comp_invalidate(VGA_W - CLOCK_W - 3, DESK_H + 4, CLOCK_W, TASKBAR_H - 6);
+    comp_invalidate(SCR_W - CLOCK_W - 3, DESK_H + 4, CLOCK_W, TASKBAR_H - 6);
 }
 
 void shell_init(void)

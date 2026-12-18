@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
@@ -14,6 +15,8 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "clock.h"
+#include "ftpd.h"
 #include "net.h"
 #include "os.h"
 #include "fsutil.h"
@@ -37,6 +40,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&e->ip_info.ip));
         s_retries = 0;
         s_state = NET_CONNECTED;
+        clock_net_up();                                   // ask the time server
+        ftpd_net_up();                                    // and start the FTP server if it is set to start by itself
     }
 }
 
@@ -202,7 +207,7 @@ static void redirect_target(const char *base, const char *loc, char *out, int n)
 }
 
 static int fetch_once(const char *url_in, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
-                      int max_bytes, volatile bool *cancel, volatile int *progress)
+                      int max_bytes, volatile bool *cancel, volatile int *progress, bool soft)
 {
     static hdr_ctx_t hc;    // one fetch at a time (the browser serialises them)
     char cur[512];
@@ -243,14 +248,14 @@ static int fetch_once(const char *url_in, char **body, int *len, char *ctype, in
             status = -2;
             continue;
         }
-        if (clen > max_bytes) { status = -3; break; }
-        cap = clen > 0 ? (int)clen + 1 : 32768;
+        if (clen > max_bytes && !soft) { status = -3; break; }
+        cap = clen > 0 ? (clen > max_bytes ? max_bytes : (int)clen) + 1 : 32768;
         buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
         if (!buf) { status = -5; break; }
         for (;;) {
             if (cancel && *cancel) { status = -4; break; }
             if (n + 4096 + 1 > cap) {
-                if (cap >= max_bytes) { status = -3; break; }
+                if (cap >= max_bytes) { if (!soft) status = -3; break; }
                 cap = cap * 2 > max_bytes + 1 ? max_bytes + 1 : cap * 2;
                 if (cap < n + 4097) cap = n + 4097;
                 char *nb = os_grow(buf, n, cap);
@@ -262,7 +267,7 @@ static int fetch_once(const char *url_in, char **body, int *len, char *ctype, in
             if (r == 0) break;
             n += r;
             if (progress) *progress = n;
-            if (n > max_bytes) { status = -3; break; }
+            if (n > max_bytes) { if (!soft) status = -3; break; }
         }
         break;
     }
@@ -277,18 +282,49 @@ static int fetch_once(const char *url_in, char **body, int *len, char *ctype, in
     return status;
 }
 
-int net_fetch(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
-              int max_bytes, volatile bool *cancel, volatile int *progress)
+static int fetch_locked(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+                        int max_bytes, volatile bool *cancel, volatile int *progress, bool soft);
+static SemaphoreHandle_t s_fetch_lock;
+static portMUX_TYPE s_fetch_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int fetch_common(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+                        int max_bytes, volatile bool *cancel, volatile int *progress, bool soft)
 {
     *body = NULL; *len = 0;
     if (ctype && ctype_n) ctype[0] = 0;
     if (s_state != NET_CONNECTED) return -1;
-    int r = fetch_once(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress);
+    // fetch_once keeps static state: the browser and the apps take turns
+    portENTER_CRITICAL(&s_fetch_mux);
+    if (!s_fetch_lock) s_fetch_lock = xSemaphoreCreateMutex();
+    portEXIT_CRITICAL(&s_fetch_mux);
+    if (!s_fetch_lock) return -5;
+    xSemaphoreTake(s_fetch_lock, portMAX_DELAY);
+    int r = fetch_locked(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress, soft);
+    xSemaphoreGive(s_fetch_lock);
+    return r;
+}
+
+static int fetch_locked(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+                        int max_bytes, volatile bool *cancel, volatile int *progress, bool soft)
+{
+    int r = fetch_once(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress, soft);
     // many sites no longer answer on plain http at all: try the secure address
     if (r == -2 && !strncasecmp(url, "http://", 7) && !(cancel && *cancel)) {
         char https[520];
         snprintf(https, sizeof(https), "https://%s", url + 7);
-        r = fetch_once(https, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress);
+        r = fetch_once(https, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress, soft);
     }
     return r;
+}
+
+int net_fetch(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+              int max_bytes, volatile bool *cancel, volatile int *progress)
+{
+    return fetch_common(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress, false);
+}
+
+int net_fetch_soft(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
+                   int max_bytes, volatile bool *cancel, volatile int *progress)
+{
+    return fetch_common(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress, true);
 }

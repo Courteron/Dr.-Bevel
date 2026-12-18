@@ -63,6 +63,10 @@ bool storage_init(void)
         BUNDLED(Hello, "Hello.elf");
         BUNDLED(CrashTest, "CrashTest.elf");
         BUNDLED(Doom, "Doom.elf");
+        BUNDLED(GpioDemo, "GpioDemo.elf");
+        BUNDLED(NetDemo, "NetDemo.elf");
+        BUNDLED(SdDemo, "SdDemo.elf");
+        BUNDLED(I2cDemo, "I2cDemo.elf");
         extern const char pic_start[] asm("_binary_Bevel_bmp_start");
         extern const char pic_end[] asm("_binary_Bevel_bmp_end");
         if (s_new_firmware) {
@@ -79,6 +83,13 @@ bool storage_init(void)
 }
 
 bool storage_ok(void) { return s_mounted; }
+
+// Size and free space of a drive root: "/disk" (internal), "/usb" or "/sd".
+bool fs_df(const char *root, uint64_t *total, uint64_t *free_bytes)
+{
+    if (!strcmp(root, DISK_ROOT)) return storage_df(total, free_bytes);
+    return esp_vfs_fat_info(root, total, free_bytes) == ESP_OK;
+}
 
 bool storage_df(uint64_t *total, uint64_t *free_bytes)
 {

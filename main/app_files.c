@@ -11,6 +11,23 @@
 #include "os.h"
 #include "fsutil.h"
 #include "esp_heap_caps.h"
+#include "hw.h"
+#include "usb_storage.h"
+#include "video.h"
+
+// The drives Files can show: the internal drive, a USB flash drive (/usb) and an SD card (/sd).
+static const char *root_of(const char *d)
+{
+    static const char *const roots[] = {DISK_ROOT, USB_ROOT, SD_ROOT};
+    for (int i = 0; i < 3; i++) {
+        size_t n = strlen(roots[i]);
+        if (!strncmp(d, roots[i], n) && (d[n] == 0 || d[n] == '/')) return roots[i];
+    }
+    return DISK_ROOT;
+}
+static bool at_root(const char *d) { return !strcmp(d, root_of(d)); }
+static const char *rel_path(const char *d) { const char *p = d + strlen(root_of(d)); return *p ? p : "/"; }
+static const char *drive_name(const char *d) { const char *r = root_of(d); return !strcmp(r, USB_ROOT) ? "USB drive" : !strcmp(r, SD_ROOT) ? "SD card" : "Drive"; }
 
 // ================================================================ filesystem helpers
 
@@ -34,6 +51,32 @@ const char *fs_basename(const char *path)
 
 bool fs_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
 bool fs_is_dir(const char *path) { struct stat st; return stat(path, &st) == 0 && S_ISDIR(st.st_mode); }
+
+bool fs_exists_exact(const char *path)
+{
+    int rl = strlen(DISK_ROOT);
+    if (strncmp(path, DISK_ROOT, rl) || (path[rl] && path[rl] != '/')) return fs_exists(path);
+    char dir[300];
+    strlcpy(dir, DISK_ROOT, sizeof(dir));
+    const char *p = path + rl;
+    while (*p == '/') p++;
+    while (*p) {
+        const char *e = strchr(p, '/');
+        int n = e ? (int)(e - p) : (int)strlen(p);
+        DIR *d = opendir(dir);
+        if (!d) return false;
+        bool found = false;
+        for (struct dirent *de; !found && (de = readdir(d)) != NULL;)
+            found = (int)strlen(de->d_name) == n && !strncmp(de->d_name, p, n);
+        closedir(d);
+        if (!found) return false;
+        int dl = strlen(dir);
+        snprintf(dir + dl, sizeof(dir) - dl, "/%.*s", n, p);
+        p += n;
+        while (*p == '/') p++;
+    }
+    return true;
+}
 
 static int ent_cmp(const void *a, const void *b)
 {
@@ -169,7 +212,9 @@ const char *fs_type_name(const fs_entry_t *e)
     const char *x = fs_ext(e->name);
     if (ext_in(x, "txt md log ini cfg csv")) return "Text";
     if (ext_in(x, "c h py sh json")) return "Source text";
-    if (ext_in(x, "bmp")) return "Picture";
+    if (ext_in(x, "bmp png jpg jpeg jpe")) return "Picture";
+    if (ext_in(x, "bvv")) return "Video";
+    if (video_is_source_ext(x)) return "Video (to prepare)";
     if (ext_in(x, "elf app")) return "Program";
     return "File";
 }
@@ -179,7 +224,7 @@ const bitmap_t *fs_type_icon(const fs_entry_t *e)
     if (e->is_dir) return &icon16_folder;
     const char *x = fs_ext(e->name);
     if (ext_in(x, "txt md log ini cfg csv c h py sh json")) return &icon16_text;
-    if (ext_in(x, "bmp")) return &icon16_image;
+    if (ext_in(x, "bmp png jpg jpeg jpe bvv") || video_is_source_ext(x)) return &icon16_image;
     if (ext_in(x, "elf app")) return strcasestr(e->name, "game") || strcasestr(e->name, "snake") || strcasestr(e->name, "blocks") ? &icon16_game : &icon16_app;
     return &icon16_file;
 }
@@ -187,7 +232,9 @@ const bitmap_t *fs_type_icon(const fs_entry_t *e)
 void os_open_file(window_t *owner, const char *path)
 {
     const char *x = fs_ext(path);
-    if (ext_in(x, "bmp")) app_viewer(path);
+    if (ext_in(x, "bmp png jpg jpeg jpe")) app_viewer(path);
+    else if (ext_in(x, "bvv")) app_video(path);
+    else if (video_is_source_ext(x)) video_open_source(owner, path);
     else if (ext_in(x, "elf app")) os_run_elf(path);
     else if (ext_in(x, "txt md log ini cfg csv c h py sh json")) app_editor(path);
     else if (msgbox(owner, "Open", "Bevel OS does not know this kind of file.\nOpen it in the text editor?", MB_ASK, MB_YESNO) == ID_YES) app_editor(path);
@@ -197,7 +244,8 @@ void os_open_file(window_t *owner, const char *path)
 
 typedef struct {
     window_t *win;
-    widget_t *list, *path_lbl, *status;
+    widget_t *list, *path_lbl, *status, *up, *crumbs;
+    int ncr; struct { int16_t start, len, end, x0, x1; } cr[24];   // the path bar: one entry per folder of the path
     char dir[256];
     fs_entry_t *ents;
     int n;
@@ -206,7 +254,7 @@ typedef struct {
 static char s_fclip[300];
 static bool s_fclip_cut;
 
-enum { FC_OPEN = 1, FC_NEW_FOLDER, FC_NEW_FILE, FC_RENAME, FC_DELETE, FC_CLOSE, FC_CUT, FC_COPY, FC_PASTE, FC_REFRESH, FC_UP, FC_NEW_WINDOW };
+enum { FC_OPEN = 1, FC_NEW_FOLDER, FC_NEW_FILE, FC_RENAME, FC_DELETE, FC_CLOSE, FC_CUT, FC_COPY, FC_PASTE, FC_REFRESH, FC_UP, FC_NEW_WINDOW, FC_GO_DISK, FC_GO_USB, FC_GO_SD, FC_EJECT };
 
 static void files_get(widget_t *lv, int i, lv_item_t *it)
 {
@@ -234,13 +282,14 @@ static void files_load(files_t *f, const char *select)
     if (select) for (int i = 0; i < f->n; i++) if (!strcasecmp(f->ents[i].name, select)) sel = i;
     ui_listview_select(f->list, sel);
     char title[300];
-    snprintf(title, sizeof(title), "%s", strlen(f->dir) > strlen(DISK_ROOT) ? f->dir + strlen(DISK_ROOT) : "/");
-    ui_set_text(f->path_lbl, title);
-    snprintf(title, sizeof(title), "Files - %s", strcmp(f->dir, DISK_ROOT) ? fs_basename(f->dir) : "Drive");
+    snprintf(title, sizeof(title), "%s%s", !strcmp(root_of(f->dir), USB_ROOT) ? "USB: " : !strcmp(root_of(f->dir), SD_ROOT) ? "SD: " : "", rel_path(f->dir));
+    ui_invalidate(f->crumbs);
+    ui_enable(f->up, strcmp(f->dir, DISK_ROOT) != 0);
+    snprintf(title, sizeof(title), "Files - %s", !at_root(f->dir) ? fs_basename(f->dir) : drive_name(f->dir));
     wm_set_title(f->win, title);
     uint64_t total = 0, fr = 0;
     char a[20] = "?", b[20] = "?", st[96];
-    if (storage_df(&total, &fr)) { os_fmt_size(a, sizeof(a), fr); os_fmt_size(b, sizeof(b), total); }
+    if (fs_df(root_of(f->dir), &total, &fr)) { os_fmt_size(a, sizeof(a), fr); os_fmt_size(b, sizeof(b), total); }
     snprintf(st, sizeof(st), "%d item%s      %s free of %s", f->n, f->n == 1 ? "" : "s", a, b);
     ui_set_text(f->status, st);
 }
@@ -253,7 +302,10 @@ static fs_entry_t *files_sel(files_t *f)
 
 static void files_up(files_t *f)
 {
-    if (!strcmp(f->dir, DISK_ROOT)) return;
+    if (at_root(f->dir)) {
+        if (strcmp(f->dir, DISK_ROOT)) { strcpy(f->dir, DISK_ROOT); files_load(f, ""); }      // up from a USB drive or an SD card: the internal drive
+        return;
+    }
     char was[68];
     strlcpy(was, fs_basename(f->dir), sizeof(was));
     *strrchr(f->dir, '/') = 0;
@@ -383,6 +435,21 @@ static void files_command(window_t *w, int cmd)
     case FC_PASTE: files_paste(f); break;
     case FC_REFRESH: { fs_entry_t *e = files_sel(f); char n[68] = ""; if (e) strlcpy(n, e->name, sizeof(n)); files_load(f, n); break; }
     case FC_UP: files_up(f); break;
+    case FC_GO_DISK: strcpy(f->dir, DISK_ROOT); files_load(f, ""); break;
+    case FC_GO_USB:
+        if (!usb_storage_mounted()) { msgbox(w, "USB drive", "No USB drive is mounted. Plug a flash drive (FAT32) into the USB port; a hub is fine.", MB_INFO, MB_OK); break; }
+        strcpy(f->dir, USB_ROOT); files_load(f, "");
+        break;
+    case FC_GO_SD:
+        if (!hw_sd_mounted() && hw_sd_mount() != 0) { msgbox(w, "SD card", "No SD card could be read. Check the wiring (see the Pins program) and that the card is FAT32.", MB_INFO, MB_OK); break; }
+        strcpy(f->dir, SD_ROOT); files_load(f, "");
+        break;
+    case FC_EJECT:
+        if (usb_storage_eject()) {
+            if (!strcmp(root_of(f->dir), USB_ROOT)) { strcpy(f->dir, DISK_ROOT); files_load(f, ""); }
+            msgbox(w, "USB drive", "You can now unplug the USB drive.", MB_INFO, MB_OK);
+        }
+        break;
     case FC_NEW_WINDOW: app_files(f->dir); break;
     }
 }
@@ -394,7 +461,8 @@ static int files_menu_state(window_t *w, int cmd)
     switch (cmd) {
     case FC_OPEN: case FC_RENAME: case FC_DELETE: case FC_CUT: case FC_COPY: return has ? 0 : MI_DISABLED;
     case FC_PASTE: return s_fclip[0] ? 0 : MI_DISABLED;
-    case FC_UP: return strcmp(f->dir, DISK_ROOT) ? 0 : MI_DISABLED;
+    case FC_UP: return !strcmp(f->dir, DISK_ROOT) ? MI_DISABLED : 0;
+    case FC_EJECT: return usb_storage_mounted() ? 0 : MI_DISABLED;
     }
     return 0;
 }
@@ -421,6 +489,11 @@ static const menu_item_t fm_edit[] = {
 static const menu_item_t fm_go[] = {
     {"&Up one folder\tBackspace", FC_UP, NULL, &icon16_up, 0},
     {"&Refresh\tF5", FC_REFRESH, NULL, NULL, 0},
+    {"-", 0, NULL, NULL, 0},
+    {"Internal &drive", FC_GO_DISK, NULL, NULL, 0},
+    {"&USB drive", FC_GO_USB, NULL, NULL, 0},
+    {"&SD card", FC_GO_SD, NULL, NULL, 0},
+    {"&Eject USB drive", FC_EJECT, NULL, NULL, 0},
     {NULL, 0, NULL, NULL, 0},
 };
 static const menu_item_t fm_bar[] = {{"&File", 0, fm_file, NULL, 0}, {"&Edit", 0, fm_edit, NULL, 0}, {"&Go", 0, fm_go, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
@@ -483,11 +556,80 @@ static bool files_key(window_t *w, const event_t *e)
     return false;
 }
 
+// ---- the path bar: each folder name of the path is a button that goes there
+static int bar_build(files_t *f)
+{
+    const char *root = root_of(f->dir);
+    int rl = strlen(root), n = 0;
+    f->cr[n].start = -1; f->cr[n].len = 0; f->cr[n].end = rl; n++;
+    const char *p = f->dir + rl;
+    while (*p && n < 24) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = strchr(p, '/');
+        int len = e ? (int)(e - p) : (int)strlen(p);
+        f->cr[n].start = (int16_t)(p - f->dir); f->cr[n].len = (int16_t)len; f->cr[n].end = (int16_t)(p - f->dir + len); n++;
+        p += len;
+    }
+    return f->ncr = n;
+}
+
+static int bar_w(files_t *f, int i)
+{
+    if (i == 0) { const char *d = drive_name(root_of(f->dir)); return gfx_text_w(d, -1, FONT_UI); }
+    return gfx_text_w(f->dir + f->cr[i].start, f->cr[i].len, FONT_UI);
+}
+
+static void bar_paint(widget_t *w, gfx_t *g)
+{
+    files_t *f = w->win->user;
+    int n = bar_build(f), sep = gfx_text_w(" > ", 3, FONT_UI), first = 0, tot = 0;
+    for (int i = 0; i < n; i++) tot += bar_w(f, i) + (i ? sep : 0);
+    while (first < n - 1 && tot > w->r.w - 12) { tot -= bar_w(f, first) + (first ? sep : 0); first++; }   // too long: the first folders are left out
+    gfx_fill(g, 0, 0, w->r.w, w->r.h, C_WHITE);
+    ui_draw_sunken(g, 0, 0, w->r.w, w->r.h);
+    int x = 4, y = (w->r.h - FONT_UI_H) / 2;
+    if (first > 0) x += gfx_text(g, x, y, "... > ", 6, FONT_UI, C_DKGREY);
+    for (int i = 0; i < n; i++) {
+        if (i < first) { f->cr[i].x0 = f->cr[i].x1 = -1; continue; }
+        if (i > first) x += gfx_text(g, x, y, " > ", 3, FONT_UI, C_DKGREY);
+        int cw = bar_w(f, i);
+        f->cr[i].x0 = (int16_t)x; f->cr[i].x1 = (int16_t)(x + cw);
+        if (i == 0) gfx_text(g, x, y, drive_name(root_of(f->dir)), -1, FONT_UI, C_BLACK);
+        else gfx_text(g, x, y, f->dir + f->cr[i].start, f->cr[i].len, FONT_UI, C_BLACK);
+        x += cw;
+    }
+}
+
+static void bar_mouse(widget_t *w, int type, int x, int y, int btn, int clicks)
+{
+    files_t *f = w->win->user;
+    if (type != EV_MOUSE_DOWN || btn != BTN_LEFT) return;
+    for (int i = 0; i < f->ncr; i++) {
+        if (f->cr[i].x0 < 0 || x < f->cr[i].x0 || x >= f->cr[i].x1) continue;
+        if (i == f->ncr - 1) return;                        // already here
+        char was[68] = "";
+        const char *next = f->dir + f->cr[i].end;           // the folder we come out of stays selected
+        while (*next == '/') next++;
+        int k = 0;
+        while (next[k] && next[k] != '/' && k < 67) { was[k] = next[k]; k++; }
+        was[k] = 0;
+        f->dir[f->cr[i].end] = 0;
+        files_load(f, was);
+        return;
+    }
+}
+static const canvas_ops_t bar_ops = {bar_paint, NULL, bar_mouse};
+
+static void up_click(widget_t *b, int code) { files_up(b->win->user); }
+static void refresh_click(widget_t *b, int code) { files_command(b->win, FC_REFRESH); }
+
 static void files_resize(window_t *w)
 {
     files_t *f = w->user;
     int cw = wm_client_w(w), ch = wm_client_h(w);
-    ui_set_rect(f->path_lbl, 30, 6, cw - 36, 14);
+    ui_set_rect(f->up, 4, 3, 34, 20);
+    ui_set_rect(f->crumbs, 42, 3, cw - 42 - 64, 20);
     ui_set_rect(f->list, 4, 26, cw - 8, ch - 26 - 22);
     ui_set_rect(f->status, 8, ch - 17, cw - 16, 14);
 }
@@ -509,8 +651,9 @@ void app_files(const char *arg)
     f->win = w;
     wm_set_menubar(w, fm_bar);
     strlcpy(f->dir, (arg && fs_is_dir(arg)) ? arg : DISK_ROOT, sizeof(f->dir));
-    ui_icon(w, 8, 4, &icon16_folder);
-    f->path_lbl = ui_label(w, 30, 6, 400, 14, "/");
+    f->up = ui_button(w, 4, 3, 34, 20, "Up", up_click);
+    f->crumbs = ui_canvas(w, 42, 3, 334, 20, &bar_ops, false);
+    ui_button(w, 380, 3, 56, 20, "Refresh", refresh_click);
     f->list = ui_listview(w, 4, 26, 432, 250, files_get);
     static const char *const titles[] = {"Name", "Size", "Type"};
     static const int widths[] = {230, 90, 90};
@@ -557,16 +700,21 @@ static void fdlg_load(fdlg_t *d)
     if (d->n < 0) d->n = 0;
     ui_listview_set_count(d->list, d->n);
     ui_listview_select(d->list, d->n ? 0 : -1);
-    ui_set_text(d->where, strlen(d->dir) > strlen(DISK_ROOT) ? d->dir + strlen(DISK_ROOT) : "/");
+    ui_set_text(d->where, rel_path(d->dir));
 }
 
 static void fdlg_accept(fdlg_t *d)
 {
     char name[80], p[300];
     strlcpy(name, ui_textfield_get(d->field), sizeof(name));
-    if (!name[0]) return;
+    if (!name[0]) {                                       // nothing typed: Open goes into the highlighted folder
+        int si = ui_listview_sel(d->list);
+        fs_entry_t *e = (si >= 0 && si < d->n) ? &d->ents[si] : NULL;
+        if (e && e->is_dir) { char q[300]; fs_join(q, sizeof(q), d->dir, e->name); strlcpy(d->dir, q, sizeof(d->dir)); fdlg_load(d); ui_focus(d->list); }
+        return;
+    }
     if (!strcmp(name, "..")) {
-        if (strcmp(d->dir, DISK_ROOT)) { *strrchr(d->dir, '/') = 0; fdlg_load(d); }
+        if (!at_root(d->dir)) { *strrchr(d->dir, '/') = 0; fdlg_load(d); }
         ui_set_text(d->field, ""); return;
     }
     fs_join(p, sizeof(p), d->dir, name);
@@ -622,7 +770,7 @@ static bool fdlg_key(window_t *w, const event_t *e)
 {
     fdlg_t *d = w->user;
     if (e->key == K_BKSP && w->focus == d->list && !(e->mods & (MOD_CTRL | MOD_ALT))) {
-        if (strcmp(d->dir, DISK_ROOT)) { *strrchr(d->dir, '/') = 0; fdlg_load(d); }
+        if (!at_root(d->dir)) { *strrchr(d->dir, '/') = 0; fdlg_load(d); }
         return true;
     }
     return false;

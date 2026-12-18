@@ -290,6 +290,8 @@ static void wm_paint(gfx_t *g, const rect_t *area)
     if (area->y + area->h > DESK_H) { shell_paint_taskbar(g, area); gfx_restore(g, &st); }
     menu_paint(g, area);
     gfx_restore(g, &st);
+    ui_popup_paint(g, area);
+    gfx_restore(g, &st);
     shell_paint_overlay(g, area);
     gfx_restore(g, &st);
 }
@@ -369,6 +371,7 @@ static void raise(window_t *w)
 void wm_activate(window_t *w)
 {
     if (menu_is_open()) menu_close_all();
+    ui_popup_close();
     if (!w) { set_active(NULL); return; }
     if (!wm_valid(w) || (w->flags & (WIN_DEAD | WIN_HIDDEN))) return;
     for (window_t *d; (d = modal_child(w)) != NULL;) w = d;
@@ -402,13 +405,13 @@ window_t *wm_create(const char *title, int cw, int ch, uint16_t flags)
     w->r.w = cw + 2 * BORDER_W;
     w->r.h = ch + top_h(w) + BORDER_W;
     if (flags & WIN_DIALOG) {
-        w->r.x = (VGA_W - w->r.w) / 2;
+        w->r.x = (SCR_W - w->r.w) / 2;
         w->r.y = (DESK_H - w->r.h) / 2;
     } else {
         w->r.x = 30 + (cascade % 6) * 22;
         w->r.y = 16 + (cascade % 6) * 22;
         cascade++;
-        if (w->r.x + w->r.w > VGA_W) w->r.x = VGA_W - w->r.w;
+        if (w->r.x + w->r.w > SCR_W) w->r.x = SCR_W - w->r.w;
         if (w->r.y + w->r.h > DESK_H) w->r.y = DESK_H - w->r.h;
     }
     if (w->r.x < 0) w->r.x = 0;
@@ -442,6 +445,7 @@ void wm_destroy(window_t *w)
 {
     if (!w || (w->flags & WIN_DEAD)) return;
     if (menu_is_open()) menu_close_all();
+    ui_popup_close();
     wm_invalidate(w);
     w->flags |= WIN_DEAD;
     // cancel dialogs that are modal to this window
@@ -515,8 +519,8 @@ static void set_frame(window_t *w, int x, int y, int fw, int fh)
 {
     if (fw < w->min_w) fw = w->min_w;
     if (fh < w->min_h) fh = w->min_h;
-    if (fw > VGA_W + 2 * BORDER_W) fw = VGA_W + 2 * BORDER_W;
-    if (fh > VGA_H) fh = VGA_H;
+    if (fw > SCR_W + 2 * BORDER_W) fw = SCR_W + 2 * BORDER_W;
+    if (fh > SCR_H) fh = SCR_H;
     if (x == w->r.x && y == w->r.y && fw == w->r.w && fh == w->r.h) return;
     bool resized = fw != w->r.w || fh != w->r.h;
     rect_t old = w->r, u;
@@ -533,7 +537,7 @@ static void set_frame(window_t *w, int x, int y, int fw, int fh)
 void wm_move(window_t *w, int x, int y)
 {
     // keep a grabbable part of the title bar on screen
-    if (x > VGA_W - 40) x = VGA_W - 40;
+    if (x > SCR_W - 40) x = SCR_W - 40;
     if (x < 40 - w->r.w) x = 40 - w->r.w;
     if (y < 0) y = 0;
     if (y > DESK_H - TITLE_H - BORDER_W) y = DESK_H - TITLE_H - BORDER_W;
@@ -557,7 +561,7 @@ void wm_maximize(window_t *w, bool on)
     if (on && !(w->flags & WIN_MAXIMIZED)) {
         w->restore = w->r;
         w->flags |= WIN_MAXIMIZED;
-        set_frame(w, -BORDER_W, -BORDER_W, VGA_W + 2 * BORDER_W, DESK_H + 2 * BORDER_W);
+        set_frame(w, -BORDER_W, -BORDER_W, SCR_W + 2 * BORDER_W, DESK_H + 2 * BORDER_W);
     } else if (!on && (w->flags & WIN_MAXIMIZED)) {
         w->flags &= ~WIN_MAXIMIZED;
         set_frame(w, w->restore.x, w->restore.y, w->restore.w, w->restore.h);
@@ -708,6 +712,7 @@ static void handle_key(const event_t *e)
     if (e->down) s_alt_clean = is_alt && !(e->mods & (MOD_CTRL | MOD_SHIFT | MOD_GUI));
     if (shell_key(e)) { if (!is_alt) s_alt_clean = false; return; }
     if (menu_is_open()) { if (e->down) menu_key(e); s_alt_clean = false; return; }
+    if (ui_popup_is_open() && ui_popup_key(e)) { s_alt_clean = false; return; }
     if (s_drag.mode >= 3) { if (e->down) kb_move_key(e); return; }
     if (s_drag.mode) return;
     if (shell_has_focus() || !s_active) { if (e->down) shell_focus_key(e); return; }
@@ -853,6 +858,7 @@ static void handle_mouse(int type, int x, int y, int btn)
         return;
     }
     if (menu_is_open() && menu_mouse(type, x, y, btn)) return;
+    if (ui_popup_is_open() && ui_popup_mouse(type, x, y, btn)) return;
 
     if (type == EV_WHEEL) {
         window_t *w = window_at(x, y);

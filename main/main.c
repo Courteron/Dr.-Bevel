@@ -1,4 +1,6 @@
 // Bevel OS: boot and the GUI task.
+#include "display.h"
+#include "esp_system.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -19,6 +21,7 @@
 #include "apps.h"
 #include "fsutil.h"
 #include "net.h"
+#include "video.h"
 #include "usb/usb_host.h"
 #include "soc/usb_dwc_struct.h"
 #include "soc/gpio_reg.h"
@@ -28,6 +31,7 @@ static const char *TAG = "os";
 
 void usb_input_start(void);
 void settings_load(void);
+void joystick_start(void);
 void app_loader_start(void);
 
 static void run_perf(void *arg) { perf_run(arg); }
@@ -111,6 +115,12 @@ bool os_serial_command(const char *cmd, char *arg)
         return true;
     }
     if (!strcmp(cmd, "usbdbg")) { extern bool usb_debug; usb_debug = atoi(arg); return true; }
+    if (!strcmp(cmd, "display")) {
+        if (!strcmp(arg, "vga") || !strcmp(arg, "st7796")) { bool ok = display_set_saved(!strcmp(arg, "vga") ? DISP_VGA : DISP_ST7796); serial_printf("%s\n", ok ? "saved: takes effect at the next restart" : "could not be saved"); }
+        else if (!strcmp(arg, "restart")) { serial_printf("restarting\n"); vTaskDelay(pdMS_TO_TICKS(100)); esp_restart(); }
+        else serial_printf("in use: %s; chosen for next start: %s\n(display vga | display st7796 | display restart)\n", display_name(display_kind()), display_name(display_saved()));
+        return true;
+    }
     if (!strcmp(cmd, "exists")) { serial_printf("%s\n", fs_is_dir(arg) ? "dir" : fs_exists(arg) ? "file" : "none"); return true; }
     if (!strcmp(cmd, "rm")) { serial_printf("%s\n", fs_delete(arg) ? "deleted" : "failed"); return true; }
     if (!strcmp(cmd, "launch")) { ev_call(launch_cmd, arg); vTaskDelay(pdMS_TO_TICKS(150)); ev_call_sync(NULL, NULL); return true; }
@@ -119,12 +129,15 @@ bool os_serial_command(const char *cmd, char *arg)
 
 static void vga_start(void *arg)
 {
-    ESP_ERROR_CHECK(vga_init());
+    esp_err_t e = vga_init();         // starts the VGA signal, or the SPI screen if that is the chosen one
+    if (e != ESP_OK && display_kind() == DISP_ST7796) ESP_LOGE(TAG, "SPI screen failed to start: %s", esp_err_to_name(e));
+    else ESP_ERROR_CHECK(e);
     if (arg) { xTaskNotifyGive((TaskHandle_t)arg); vTaskDelete(NULL); }
 }
 
 static void gui_task(void *unused)
 {
+    display_early_init();             // which screen? (the SPI screen unless BOOT was pressed or the settings say otherwise)
     if (VGA_ISR_CORE == xPortGetCoreID()) vga_start(NULL);
     else {
         // the scan-out interrupt lives on whichever core starts the panel
@@ -133,10 +146,13 @@ static void gui_task(void *unused)
     }
     storage_init();
     settings_load();
+    joystick_start();
     wm_init();
+    video_init();
     app_loader_start();
     net_boot();
     vga_cursor_show(true);
+    display_recovery_start();
     wm_pump(0);
     ESP_LOGI(TAG, "desktop up at %u ms", (unsigned)os_uptime_ms());
     wm_run();

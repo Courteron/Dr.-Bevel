@@ -7,6 +7,7 @@
 // rewriting rows that are about to be fetched (tear-free without a second framebuffer).
 #include <string.h>
 #include "vga.h"
+#include "display.h"
 #include "esp_lcd_panel_rgb.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_heap_caps.h"
@@ -23,10 +24,10 @@ static const char *TAG = "vga";
 // Pin map (see docs/HANDOFF.md). Do not change without asking the human: it is wired.
 #define PIN_R_LO 5
 #define PIN_R_HI 4
-#define PIN_G_LO 7
-#define PIN_G_HI 6
-#define PIN_B_LO 16
-#define PIN_B_HI 15
+#define PIN_G_LO 16 //7
+#define PIN_G_HI 15 //6
+#define PIN_B_LO 7 //16
+#define PIN_B_HI 6 //15
 #define PIN_HSYNC 17
 #define PIN_VSYNC 18
 
@@ -146,6 +147,7 @@ esp_err_t vga_init(void)
 {
     s_fb = heap_caps_aligned_calloc(64, 1, VGA_W * VGA_H, MALLOC_CAP_SPIRAM);
     if (!s_fb) return ESP_ERR_NO_MEM;
+    if (display_kind() == DISP_ST7796) { lcd_set_fb(s_fb); return lcd_init(); }     // no VGA signal in this mode
     s_isr_core = xPortGetCoreID();
 
     esp_lcd_rgb_panel_config_t cfg = {
@@ -193,6 +195,7 @@ uint8_t *vga_fb(void) { return s_fb; }
 
 void vga_cursor_shape(const uint8_t *px, int w, int h, int hot_x, int hot_y)
 {
+    if (display_kind() == DISP_ST7796) { lcd_cursor_shape(px, w, h, hot_x, hot_y); return; }
     if (w > CUR_MAX_W) w = CUR_MAX_W;
     if (h > CUR_MAX_H) h = CUR_MAX_H;
     int px_x = s_cur_x + s_cur_hx, px_y = s_cur_y + s_cur_hy; // pointer position stays put
@@ -207,14 +210,16 @@ void vga_cursor_shape(const uint8_t *px, int w, int h, int hot_x, int hot_y)
 
 void vga_cursor_move(int x, int y)
 {
+    if (display_kind() == DISP_ST7796) { lcd_cursor_move(x, y); return; }
     s_cur_x = x - s_cur_hx;
     s_cur_y = y - s_cur_hy;
 }
 
-void vga_cursor_show(bool on) { s_cur_on = on; }
+void vga_cursor_show(bool on) { if (display_kind() == DISP_ST7796) { lcd_cursor_show(on); return; } s_cur_on = on; }
 
 void vga_cursor_get(int *x, int *y, bool *shown)
 {
+    if (display_kind() == DISP_ST7796) { lcd_cursor_get(x, y, shown); return; }
     if (x) *x = s_cur_x + s_cur_hx;
     if (y) *y = s_cur_y + s_cur_hy;
     if (shown) *shown = s_cur_on;
@@ -222,6 +227,7 @@ void vga_cursor_get(int *x, int *y, bool *shown)
 
 void vga_cursor_overlay(uint8_t *dst)
 {
+    if (display_kind() == DISP_ST7796) { lcd_cursor_overlay(dst); return; }
     if (!s_cur_on) return;
     for (int y = 0; y < s_cur_h; y++) {
         for (int x = 0; x < s_cur_w; x++) {
@@ -251,6 +257,7 @@ static inline bool IRAM_ATTR rows_busy(int y0, int y1, uint32_t est_cycles)
 
 int IRAM_ATTR vga_wait_rows(int y0, int y1, int est_us)
 {
+    if (display_kind() == DISP_ST7796) return 0;
     uint32_t est = (uint32_t)est_us * (CPU_HZ / 1000000);
     if (!rows_busy(y0, y1, est)) return 0;
     uint32_t t0 = esp_cpu_get_cycle_count();

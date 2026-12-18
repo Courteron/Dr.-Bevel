@@ -38,6 +38,7 @@ bool os_task_kill(int task_id);             // false if task_id is not a loaded 
 bool storage_init(void);
 bool storage_ok(void);
 bool storage_df(uint64_t *total, uint64_t *free_bytes);
+bool fs_df(const char *root, uint64_t *total, uint64_t *free_bytes);   // "/disk", "/usb" or "/sd"
 void storage_unmount(void);
 void os_fmt_size(char *buf, int n, uint64_t bytes);
 

@@ -51,6 +51,13 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
 - Windows move, resize, minimise, maximise and close; menus, dialogs, Alt+Tab, a task list
   (Ctrl+Alt+Del). Everything works with the mouse alone and with the keyboard alone (F1 lists
   every shortcut).
+- Accented text and keyboard layouts (US, UK, German, French, Spanish, Swiss German, Swiss French), a drop-down list, network time
+  (SNTP) with time zones, and an FTP server to reach the files over Wi-Fi.
+- Starts on the SPI screen; BOOT within the first 30 s restarts on the VGA monitor for that session.
+- Pictures: PNG and JPEG (baseline and progressive) in the Picture Viewer, Files and the browser. In the browser every
+  `<img>` shows as a thumbnail of 100 x 100 at most; a click enlarges it in a preview window.
+- Video Player: plays videos prepared on a PC (`tools/bvv_convert.py` turns an MP4 into a 24 fps, 64-colour `.bvv`
+  file), streamed from a USB stick through a read-ahead buffer; see [docs/VIDEO.md](docs/VIDEO.md).
 - Built-in programs: Files, Text Editor, Picture Viewer (BMP, dithered to 64 colours), Terminal,
   Settings, System Information, Tasks, Help, Benchmark, Widget Gallery, Network (Wi-Fi) and
   Browser.
@@ -159,7 +166,7 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   the beam. That gives tear-free updates with a single framebuffer; it also turned out cheaper
   than not waiting, because the scan-out has just pulled those rows into the cache.
 - **Window manager and toolkit** (`main/wm.c`, `main/ui.c`, `main/menu.c`, `main/dlg.c`,
-  `main/shell.c`): z-order, focus, keyboard navigation, buttons, lists, text fields, sliders,
+  `main/shell.c`): z-order, focus, keyboard navigation, buttons, lists, drop-down lists, text fields, sliders,
   menus, dialogs, the taskbar and desktop. No LVGL.
 - **Cores:** the scan-out interrupt and the GUI task share core 1 (moving the interrupt to the
   other core broke beam racing; see [docs/PERF.md](docs/PERF.md)). USB, the drive, the serial

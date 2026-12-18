@@ -5,6 +5,7 @@
 // (fast, and overdraw there is cheap), then copied to PSRAM exactly once, timed so the scan-out
 // is not reading those rows ("beam racing"). That gives flicker-free and tear-free updates with a
 // single framebuffer and the minimum possible PSRAM traffic.
+#include "display.h"
 #include <string.h>
 #include "comp.h"
 #include "vga.h"
@@ -31,7 +32,7 @@ static inline int area(const rect_t *r) { return r->w * r->h; }
 
 void IRAM_ATTR comp_invalidate_rect(const rect_t *in)
 {
-    rect_t r, screen = {0, 0, VGA_W, VGA_H};
+    rect_t r, screen = {0, 0, SCR_W, SCR_H};
     if (!rect_intersect(&r, in, &screen)) return;
     for (;;) {
         // Merge with any rectangle where the union wastes little; repeat as the result may now touch others.
@@ -65,7 +66,7 @@ void comp_invalidate(int x, int y, int w, int h)
     comp_invalidate_rect(&r);
 }
 
-void comp_invalidate_all(void) { comp_invalidate(0, 0, VGA_W, VGA_H); }
+void comp_invalidate_all(void) { comp_invalidate(0, 0, SCR_W, SCR_H); }
 bool comp_dirty(void) { return s_ndirty > 0; }
 
 int IRAM_ATTR comp_flush(void)
@@ -92,7 +93,7 @@ int IRAM_ATTR comp_flush(void)
         // widen to a 16-pixel grid: aligned 128-bit stores and whole cache lines
         int x0 = list[i].x & ~15;
         int x1 = (list[i].x + list[i].w + 15) & ~15;
-        if (x1 > VGA_W) x1 = VGA_W;
+        if (x1 > SCR_W) x1 = SCR_W;
         int w = x1 - x0;
         int y = list[i].y, y_end = list[i].y + list[i].h;
         int rows_max = SCRATCH_BYTES / w;
@@ -120,6 +121,7 @@ int IRAM_ATTR comp_flush(void)
             } else {
                 for (int r = 0; r < rows; r++, d += VGA_W, s += w) memcpy(d, s, w);
             }
+            if (display_kind() == DISP_ST7796) lcd_push(x0, y, w, rows, s_scratch, w);
             uint32_t t3 = esp_cpu_get_cycle_count();
             c_render += t1 - t0;
             c_copy += t3 - t2;

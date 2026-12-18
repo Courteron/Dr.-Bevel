@@ -6,12 +6,23 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "joystick.h"
+#include "usb_storage.h"
+#include "display.h"
+#include "png.h"
+#include "net.h"
+#include "video.h"
+#include "layout.h"
+#include "clock.h"
+#include "ftpd.h"
 #include "wm.h"
 #include "apps.h"
 #include "os.h"
 #include "comp.h"
 #include "fsutil.h"
 #include "esp_heap_caps.h"
+
+static bool is_web(const char *s) { return !strncasecmp(s, "http://", 7) || !strncasecmp(s, "https://", 8); }
 
 // ================================================================ settings
 
@@ -38,8 +49,23 @@ void settings_load(void)
         else if (!strcmp(line, "mouse_speed") && v >= 1 && v <= 10) input_mouse_speed = v;
         else if (!strcmp(line, "repeat_delay") && v >= 100 && v <= 1000) input_repeat_delay = v;
         else if (!strcmp(line, "repeat_rate") && v >= 2 && v <= 50) input_repeat_rate = v;
+        else if (!strcmp(line, "joy")) joy_cfg.enabled = v != 0;
+        else if (!strcmp(line, "joy_speed") && v >= 1 && v <= 10) joy_cfg.speed = v;
+        else if (!strcmp(line, "joy_invx")) joy_cfg.inv_x = v != 0;
+        else if (!strcmp(line, "joy_invy")) joy_cfg.inv_y = v != 0;
+        else if (!strcmp(line, "video_autoplay")) video_autoplay = v != 0;
+        else if (!strcmp(line, "tz")) { for (int i = 0; i < clock_zone_count(); i++) if (!strcmp(eq + 1, clock_zone_name(i))) clock_set_zone(i); }
+        else if (!strcmp(line, "ntp")) clock_ntp_enable(v != 0);
+        else if (!strcmp(line, "ftp")) ftpd_autostart = v != 0;
+        else if (!strcmp(line, "ftp_user")) strlcpy(ftpd_user, eq + 1, sizeof(ftpd_user));
+        else if (!strcmp(line, "ftp_pass")) strlcpy(ftpd_pass, eq + 1, sizeof(ftpd_pass));
+        else if (!strcmp(line, "bal_r") && v >= 0 && v <= 255) display_bal[0] = v;
+        else if (!strcmp(line, "bal_g") && v >= 0 && v <= 255) display_bal[1] = v;
+        else if (!strcmp(line, "bal_b") && v >= 0 && v <= 255) display_bal[2] = v;
+        else if (!strcmp(line, "kbd_layout")) { for (int i = 0; i < layout_count; i++) if (!strcmp(eq + 1, layout_name[i])) input_layout_set(i); }
     }
     free(s);
+    display_balance_update();
 }
 
 bool settings_save(void)
@@ -49,15 +75,22 @@ bool settings_save(void)
     if (!f) return false;
     fprintf(f, "desktop=%d\nmouse_speed=%d\nrepeat_delay=%d\nrepeat_rate=%d\n", shell_desktop_color, input_mouse_speed,
             input_repeat_delay, input_repeat_rate);
+    fprintf(f, "joy=%d\njoy_speed=%d\njoy_invx=%d\njoy_invy=%d\n", joy_cfg.enabled, joy_cfg.speed, joy_cfg.inv_x, joy_cfg.inv_y);
+    fprintf(f, "video_autoplay=%d\n", video_autoplay);
+    fprintf(f, "bal_r=%d\nbal_g=%d\nbal_b=%d\n", display_bal[0], display_bal[1], display_bal[2]);
+    fprintf(f, "kbd_layout=%s\n", layout_name[input_layout_get()]);
+    fprintf(f, "tz=%s\nntp=%d\n", clock_zone_name(clock_zone()), clock_ntp_enabled());
+    fprintf(f, "ftp=%d\nftp_user=%s\nftp_pass=%s\n", ftpd_autostart, ftpd_user, ftpd_pass);
     if (fclose(f) != 0) return false;
     unlink(SETTINGS_FILE);
     return rename(SETTINGS_FILE ".tmp", SETTINGS_FILE) == 0;
 }
 
 static window_t *s_set;
-static struct { widget_t *colors, *speed, *delay, *rate, *test; uint8_t old_color; int old_speed, old_delay, old_rate; } s_sd;
+static struct { widget_t *colors, *speed, *delay, *rate, *layouts, *test; uint8_t old_color; int old_speed, old_delay, old_rate, old_layout; } s_sd;
 
 static void colors_get(widget_t *lv, int i, lv_item_t *it) { it->text = s_colors[i].name; }
+static void layouts_get(widget_t *dd, int i, lv_item_t *it) { it->text = layout_name[i]; }
 
 static void set_apply(widget_t *w, int code)
 {
@@ -66,6 +99,8 @@ static void set_apply(widget_t *w, int code)
     input_mouse_speed = ui_slider_get(s_sd.speed);
     input_repeat_delay = 100 + ui_slider_get(s_sd.delay) * 100;
     input_repeat_rate = ui_slider_get(s_sd.rate) * 5;
+    int l = ui_dropdown_sel(s_sd.layouts);
+    if (l >= 0 && l != input_layout_get()) input_layout_set(l);        // typing changes as soon as it is picked
     // preview swatch
     for (widget_t *x = s_set->widgets; x; x = x->next) if (!strcmp(x->cls->name, "canvas")) ui_invalidate(x);
 }
@@ -92,6 +127,7 @@ static void set_cancel(widget_t *b, int code)
     input_mouse_speed = s_sd.old_speed;
     input_repeat_delay = s_sd.old_delay;
     input_repeat_rate = s_sd.old_rate;
+    input_layout_set(s_sd.old_layout);
     comp_invalidate_all();
     wm_destroy(s_set);
 }
@@ -99,44 +135,160 @@ static void set_cancel(widget_t *b, int code)
 static bool set_close(window_t *w) { set_cancel(NULL, 0); return false; }
 static void set_destroy(window_t *w) { s_set = NULL; }
 
+// ---------------------------------------------------------------- Colour balance: maximum level of each channel (0..255)
+static struct { window_t *win; widget_t *sl[3], *val[3]; int old[3]; } s_bl;
+
+static void bl_apply(widget_t *w, int code)
+{
+    for (int i = 0; i < 3; i++) {
+        display_bal[i] = ui_slider_get(s_bl.sl[i]);
+        char t[8];
+        snprintf(t, sizeof(t), "%d", display_bal[i]);
+        ui_set_text(s_bl.val[i], t);
+    }
+    display_balance_update();
+    comp_invalidate_all();
+}
+static void bl_reset(widget_t *b, int code) { for (int i = 0; i < 3; i++) ui_slider_set(s_bl.sl[i], 255); bl_apply(b, 0); }
+static void bl_ok(widget_t *b, int code) { bl_apply(b, 0); settings_save(); wm_close(b->win); }
+static void bl_cancel(widget_t *b, int code)
+{
+    for (int i = 0; i < 3; i++) display_bal[i] = s_bl.old[i];
+    display_balance_update();
+    comp_invalidate_all();
+    wm_close(b->win);
+}
+static void bl_destroy(window_t *w) { s_bl.win = NULL; }
+
+static void set_balance(widget_t *b, int code)
+{
+    if (s_bl.win && wm_valid(s_bl.win)) { wm_activate(s_bl.win); return; }
+    window_t *w = wm_create("Colour balance", 330, 190, WIN_DIALOG);
+    w->icon = &icon16_settings;
+    w->on_destroy = bl_destroy;
+    w->owner = b->win;
+    s_bl.win = w;
+    static const char *names[3] = {"&Red:", "&Green:", "&Blue:"};
+    for (int i = 0; i < 3; i++) {
+        s_bl.old[i] = display_bal[i];
+        char t[8];
+        snprintf(t, sizeof(t), "%d", display_bal[i]);
+        ui_label(w, 12, 18 + i * 32, 50, 14, names[i]);
+        s_bl.sl[i] = ui_slider(w, 62, 12 + i * 32, 210, 0, 255, display_bal[i]);
+        s_bl.sl[i]->on_action = bl_apply;
+        s_bl.val[i] = ui_label(w, 280, 18 + i * 32, 40, 14, t);
+    }
+    ui_label(w, 12, 112, 306, 14, "Maximum level of each colour, 0-255 (255 = normal).");
+    ui_button(w, 12, 156, 80, 24, "R&eset", bl_reset);
+    widget_t *ok = ui_button(w, 156, 156, 78, 24, "OK", bl_ok);
+    widget_t *ca = ui_button(w, 238, 156, 78, 24, "Cancel", bl_cancel);
+    w->def_btn = ok; w->cancel_btn = ca;
+    w->focus = s_bl.sl[1];
+    wm_show(w);
+}
+
+static void set_hardware(widget_t *b, int c) { app_hwsettings(NULL); }
+
+// ---------------------------------------------------------------- Clock: time zone and network time
+static struct { window_t *win; widget_t *zone, *ntp, *time, *status; int old_zone, old_ntp, timer; } s_ck;
+
+static void zones_get(widget_t *dd, int i, lv_item_t *it) { it->text = clock_zone_name(i); }
+
+static void clk_refresh(void)
+{
+    char t[64];
+    clock_format(t, sizeof(t) - 14, true);
+    char line[96];
+    snprintf(line, sizeof(line), "Local time: %s", t);
+    ui_set_text(s_ck.time, line);
+    ui_set_text(s_ck.status, clock_status());
+}
+
+static void clk_apply(widget_t *w, int code)
+{
+    int z = ui_dropdown_sel(s_ck.zone);
+    if (z >= 0 && z != clock_zone()) clock_set_zone(z);
+    clock_ntp_enable(ui_checked(s_ck.ntp));
+    clk_refresh();
+}
+
+static void clk_tick(void *arg) { if (s_ck.win && wm_valid(s_ck.win)) clk_refresh(); }
+static void clk_ok(widget_t *b, int code) { settings_save(); wm_close(b->win); }
+static void clk_cancel(widget_t *b, int code) { clock_set_zone(s_ck.old_zone); clock_ntp_enable(s_ck.old_ntp); wm_close(b->win); }
+static void clk_destroy(window_t *w) { timer_del(s_ck.timer); s_ck.win = NULL; }
+
+static void set_clock(widget_t *b, int code)
+{
+    if (s_ck.win && wm_valid(s_ck.win)) { wm_activate(s_ck.win); return; }
+    window_t *w = wm_create("Clock", 330, 154, WIN_DIALOG);
+    w->icon = &icon16_logo;
+    w->on_destroy = clk_destroy;
+    w->owner = b->win;
+    s_ck.win = w;
+    s_ck.old_zone = clock_zone(); s_ck.old_ntp = clock_ntp_enabled();
+    ui_label(w, 12, 18, 80, 14, "Time &zone:");
+    s_ck.zone = ui_dropdown(w, 92, 14, 224, zones_get);
+    ui_dropdown_set_count(s_ck.zone, clock_zone_count());
+    ui_dropdown_select(s_ck.zone, clock_zone());
+    s_ck.zone->on_action = clk_apply;
+    s_ck.ntp = ui_checkbox(w, 12, 46, 300, "Set the time from the &network (NTP)", clock_ntp_enabled());
+    s_ck.ntp->on_action = clk_apply;
+    s_ck.time = ui_label(w, 12, 76, 300, 14, "");
+    s_ck.status = ui_label(w, 12, 94, 300, 14, "");
+    widget_t *ok = ui_button(w, 156, 120, 78, 24, "OK", clk_ok);
+    widget_t *ca = ui_button(w, 238, 120, 78, 24, "Cancel", clk_cancel);
+    w->def_btn = ok; w->cancel_btn = ca;
+    clk_refresh();
+    s_ck.timer = timer_add(1000, true, clk_tick, NULL);
+    wm_show(w);
+}
+
 void app_settings(const char *arg)
 {
     if (s_set) { wm_activate(s_set); return; }
-    window_t *w = wm_create("Settings", 400, 292, WIN_DIALOG);
+    window_t *w = wm_create("Settings", 400, 322, WIN_DIALOG);
     w->icon = &icon16_settings;
     s_set = w;
     s_sd.old_color = shell_desktop_color; s_sd.old_speed = input_mouse_speed;
-    s_sd.old_delay = input_repeat_delay; s_sd.old_rate = input_repeat_rate;
+    s_sd.old_delay = input_repeat_delay; s_sd.old_rate = input_repeat_rate; s_sd.old_layout = input_layout_get();
 
-    ui_groupbox(w, 10, 8, 380, 124, "Desktop");
+    ui_groupbox(w, 10, 8, 380, 108, "Desktop");
     ui_label(w, 22, 28, 100, 14, "&Colour:");
-    s_sd.colors = ui_listview(w, 22, 44, 180, 78, colors_get);
+    s_sd.colors = ui_listview(w, 22, 44, 180, 62, colors_get);
     ui_listview_set_count(s_sd.colors, NCOLORS);
     for (int i = 0; i < NCOLORS; i++) if (s_colors[i].color == shell_desktop_color) ui_listview_select(s_sd.colors, i);
     s_sd.colors->on_action = set_apply;
-    ui_canvas(w, 230, 44, 140, 78, &swatch_ops, false);
+    ui_canvas(w, 230, 44, 140, 62, &swatch_ops, false);
 
-    ui_groupbox(w, 10, 138, 380, 46, "Mouse");
-    ui_label(w, 22, 160, 100, 14, "Pointer &speed:");
-    ui_label(w, 122, 160, 30, 14, "Slow");
-    s_sd.speed = ui_slider(w, 152, 154, 190, 1, 10, input_mouse_speed);
+    ui_groupbox(w, 10, 122, 380, 46, "Mouse");
+    ui_label(w, 22, 144, 100, 14, "Pointer &speed:");
+    ui_label(w, 122, 144, 30, 14, "Slow");
+    s_sd.speed = ui_slider(w, 152, 138, 190, 1, 10, input_mouse_speed);
     s_sd.speed->on_action = set_apply;
-    ui_label(w, 350, 160, 30, 14, "Fast");
+    ui_label(w, 350, 144, 30, 14, "Fast");
 
-    ui_groupbox(w, 10, 190, 380, 64, "Keyboard");
-    ui_label(w, 22, 210, 100, 14, "Repeat &delay:");
-    ui_label(w, 122, 210, 30, 14, "Short");
-    s_sd.delay = ui_slider(w, 152, 204, 190, 1, 8, (input_repeat_delay - 100) / 100);
+    ui_groupbox(w, 10, 174, 380, 88, "Keyboard");
+    ui_label(w, 22, 196, 100, 14, "Lay&out:");
+    s_sd.layouts = ui_dropdown(w, 122, 192, 250, layouts_get);          // the layout is what the keys type: US, French, Swiss...
+    ui_dropdown_set_count(s_sd.layouts, layout_count);
+    ui_dropdown_select(s_sd.layouts, input_layout_get());
+    s_sd.layouts->on_action = set_apply;
+    ui_label(w, 22, 222, 100, 14, "Repeat &delay:");
+    ui_label(w, 122, 222, 30, 14, "Short");
+    s_sd.delay = ui_slider(w, 152, 216, 190, 1, 8, (input_repeat_delay - 100) / 100);
     s_sd.delay->on_action = set_apply;
-    ui_label(w, 350, 210, 30, 14, "Long");
-    ui_label(w, 22, 232, 100, 14, "Repeat &rate:");
-    ui_label(w, 122, 232, 30, 14, "Slow");
-    s_sd.rate = ui_slider(w, 152, 226, 190, 1, 8, input_repeat_rate / 5);
+    ui_label(w, 350, 222, 30, 14, "Long");
+    ui_label(w, 22, 244, 100, 14, "Repeat &rate:");
+    ui_label(w, 122, 244, 30, 14, "Slow");
+    s_sd.rate = ui_slider(w, 152, 238, 190, 1, 8, input_repeat_rate / 5);
     s_sd.rate->on_action = set_apply;
-    ui_label(w, 350, 232, 30, 14, "Fast");
+    ui_label(w, 350, 244, 30, 14, "Fast");
 
-    widget_t *ok = ui_button(w, 228, 260, 78, 24, "OK", set_ok);
-    widget_t *ca = ui_button(w, 312, 260, 78, 24, "Cancel", set_cancel);
+    ui_button(w, 10, 268, 110, 24, "&Hardware...", set_hardware);
+    ui_button(w, 126, 268, 90, 24, "&Clock...", set_clock);
+    ui_button(w, 222, 268, 168, 24, "Colour &balance...", set_balance);
+    widget_t *ok = ui_button(w, 228, 294, 78, 24, "OK", set_ok);
+    widget_t *ca = ui_button(w, 312, 294, 78, 24, "Cancel", set_cancel);
     w->def_btn = ok; w->cancel_btn = ca;
     w->on_close = set_close;
     w->on_destroy = set_destroy;
@@ -330,6 +482,40 @@ static void view_resize(window_t *w)
 }
 static void view_destroy(window_t *w) { viewer_t *v = w->user; free(v->px); free(v); }
 
+// Picture from the web: asks for an address, then opens it in the Picture Viewer.
+void app_webpicture(const char *arg)
+{
+    char url[300] = "https://";
+    if (arg && arg[0]) strlcpy(url, arg, sizeof(url));
+    else if (!inputbox(NULL, "Web Picture Viewer", "Address of a PNG or JPEG picture (http:// or https://):", url, sizeof(url))) return;
+    if (!is_web(url)) { msgbox(NULL, "Web Picture Viewer", "The address must start with http:// or https://", MB_WARN, MB_OK); return; }
+    app_viewer(url);
+}
+
+
+static bool ext_is_png_jpeg(const char *x) { return !strcasecmp(x, "png") || !strcasecmp(x, "jpg") || !strcasecmp(x, "jpeg") || !strcasecmp(x, "jpe"); }
+
+// PNG or JPEG from a file or from the web, reduced to fit 1600 x 1200 (the viewer pans and zooms the result).
+static uint8_t *png_load(const char *where, int *iw, int *ih, int *sw, int *sh, const char **err)
+{
+    uint8_t *data = NULL;
+    int n = 0;
+    if (is_web(where)) {
+        net_boot();
+        char ctype[40];
+        int st = net_fetch(where, (char **)&data, &n, ctype, sizeof(ctype), NULL, 0, 6 * 1024 * 1024, NULL, NULL);
+        if (st < 0) { *err = net_error_text(st); return NULL; }
+        if (st >= 400) { free(data); *err = "The server could not provide this picture."; return NULL; }
+    } else data = (uint8_t *)fs_read_all(where, &n);
+    if (!data) { *err = "The file could not be read."; return NULL; }
+    img_t im;
+    int r = img_decode(data, n, 1600, 1200, 0xFFFFFF, &im);
+    free(data);
+    if (r != IMG_OK) { *err = img_error_text(r); return NULL; }
+    *iw = im.w; *ih = im.h; *sw = im.src_w; *sh = im.src_h;
+    return im.px;
+}
+
 void app_viewer(const char *arg)
 {
     char path[300] = "";
@@ -339,16 +525,18 @@ void app_viewer(const char *arg)
         if (!file_dialog(NULL, false, "Open Picture", path, sizeof(path))) return;
     }
     const char *err;
-    int iw, ih;
+    int iw, ih, sw = 0, sh = 0;
     wm_busy(true);
-    uint8_t *px = bmp_load(path, &iw, &ih, &err);
+    uint8_t *px = (is_web(path) || ext_is_png_jpeg(fs_ext(path))) ? png_load(path, &iw, &ih, &sw, &sh, &err)
+                                                                       : bmp_load(path, &iw, &ih, &err);
     wm_busy(false);
     if (!px) { msgbox(NULL, "Picture Viewer", err, MB_ERROR, MB_OK); return; }
     viewer_t *v = calloc(1, sizeof(viewer_t));
     v->px = px; v->w = iw; v->h = ih; v->zoom = 1;
     int cw = iw < 160 ? 160 : iw > 600 ? 600 : iw, ch = ih < 100 ? 100 : ih > 400 ? 400 : ih;
     char title[96];
-    snprintf(title, sizeof(title), "%s (%d x %d) - Picture Viewer", fs_basename(path), iw, ih);
+    if (sw && (sw != iw || sh != ih)) snprintf(title, sizeof(title), "%s (%d x %d, from %d x %d) - Picture Viewer", fs_basename(path), iw, ih, sw, sh);
+    else snprintf(title, sizeof(title), "%s (%d x %d) - Picture Viewer", fs_basename(path), iw, ih);
     window_t *w = wm_create(title, cw, ch, WIN_RESIZABLE);
     w->icon = &icon16_image;
     w->user = v;
@@ -426,6 +614,19 @@ static void term_path(term_t *t, const char *arg, char *out, int n)
 
 static const char *term_show(const char *path) { return path[strlen(DISK_ROOT)] ? path + strlen(DISK_ROOT) : "/"; }
 
+// Names are taken as typed: "sd" is not "SD". FAT would find either, and for the card's mount point
+// that means a different, empty folder on the drive, so every lookup checks the exact spelling.
+static bool term_dir(const char *p) { return fs_is_dir(p) && fs_exists_exact(p); }
+static bool term_exists(const char *p) { return fs_exists_exact(p); }
+static bool term_parent_ok(const char *p)
+{
+    char d[300];
+    strlcpy(d, p, sizeof(d));
+    char *s = strrchr(d, '/');
+    if (s && s > d) *s = 0;
+    return term_dir(d);
+}
+
 static void term_exec(term_t *t, char *line)
 {
     char *argv[4] = {0};
@@ -453,7 +654,14 @@ static void term_exec(term_t *t, char *line)
     } else if (!strcmp(c, "ls") || !strcmp(c, "dir")) {
         term_path(t, argv[1], a, sizeof(a));
         fs_entry_t *list;
-        int n = fs_list(a, &list);
+        if (!term_dir(a) && term_exists(a)) {          // a file: its own line
+            struct stat st;
+            char sz[24] = "?";
+            if (stat(a, &st) == 0) os_fmt_size(sz, sizeof(sz), st.st_size);
+            term_printf(t, "%12s  %s\n", sz, fs_basename(a));
+            return;
+        }
+        int n = term_dir(a) ? fs_list(a, &list) : -1;
         if (n < 0) { term_printf(t, "ls: no such folder: %s\n", argv[1] ? argv[1] : ""); return; }
         for (int i = 0; i < n; i++) {
             char sz[24] = "<folder>";
@@ -464,14 +672,14 @@ static void term_exec(term_t *t, char *line)
         free(list);
     } else if (!strcmp(c, "cd")) {
         term_path(t, argv[1] ? argv[1] : "/", a, sizeof(a));
-        if (fs_is_dir(a)) strlcpy(t->cwd, a, sizeof(t->cwd)); else term_printf(t, "cd: no such folder: %s\n", argv[1]);
+        if (term_dir(a)) strlcpy(t->cwd, a, sizeof(t->cwd)); else term_printf(t, "cd: no such folder: %s\n", argv[1]);
     } else if (!strcmp(c, "pwd")) {
         term_printf(t, "%s\n", term_show(t->cwd));
     } else if (!strcmp(c, "cat") || !strcmp(c, "type")) {
         if (!argv[1]) { term_puts(t, "cat: which file?\n"); return; }
         term_path(t, argv[1], a, sizeof(a));
         int n;
-        char *s = fs_is_dir(a) ? NULL : fs_read_all(a, &n);
+        char *s = fs_is_dir(a) || !term_exists(a) ? NULL : fs_read_all(a, &n);
         if (!s) { term_printf(t, "cat: cannot read %s\n", argv[1]); return; }
         if (n > 16000) { s[16000] = 0; }
         for (int i = 0; s[i]; i++) if ((unsigned char)s[i] < 32 && s[i] != '\n' && s[i] != '\t' && s[i] != '\r') s[i] = '.';
@@ -481,27 +689,30 @@ static void term_exec(term_t *t, char *line)
     } else if (!strcmp(c, "mkdir")) {
         if (!argv[1]) { term_puts(t, "mkdir: which name?\n"); return; }
         term_path(t, argv[1], a, sizeof(a));
-        if (mkdir(a, 0777) != 0) term_printf(t, "mkdir: cannot create %s\n", argv[1]);
+        if (!term_parent_ok(a)) term_printf(t, "mkdir: no such folder: %s\n", argv[1]);
+        else if (mkdir(a, 0777) != 0) term_printf(t, "mkdir: cannot create %s\n", argv[1]);
     } else if (!strcmp(c, "rm") || !strcmp(c, "del") || !strcmp(c, "rmdir")) {
         if (!argv[1]) { term_puts(t, "rm: which name?\n"); return; }
         term_path(t, argv[1], a, sizeof(a));
-        if (!strcmp(a, DISK_ROOT) || !fs_exists(a)) term_printf(t, "rm: no such file: %s\n", argv[1]);
+        if (!strcmp(a, DISK_ROOT) || !term_exists(a)) term_printf(t, "rm: no such file: %s\n", argv[1]);
         else if (!fs_delete(a)) term_printf(t, "rm: cannot delete %s\n", argv[1]);
     } else if (!strcmp(c, "cp") || !strcmp(c, "mv")) {
         if (!argv[1] || !argv[2]) { term_printf(t, "%s: needs a source and a destination\n", c); return; }
         term_path(t, argv[1], a, sizeof(a));
         term_path(t, argv[2], b, sizeof(b));
-        if (fs_is_dir(b)) { char tmp[300]; fs_join(tmp, sizeof(tmp), b, fs_basename(a)); strlcpy(b, tmp, sizeof(b)); }
-        if (!fs_exists(a)) term_printf(t, "%s: no such file: %s\n", c, argv[1]);
+        if (term_dir(b)) { char tmp[300]; fs_join(tmp, sizeof(tmp), b, fs_basename(a)); strlcpy(b, tmp, sizeof(b)); }
+        if (!term_exists(a)) term_printf(t, "%s: no such file: %s\n", c, argv[1]);
+        else if (!term_parent_ok(b)) term_printf(t, "%s: no such folder: %s\n", c, argv[2]);
         else if (c[0] == 'c' ? !fs_copy(a, b) : rename(a, b) != 0) term_printf(t, "%s: failed\n", c);
     } else if (!strcmp(c, "edit")) {
         term_path(t, argv[1], a, sizeof(a));
+        if (argv[1] && !term_parent_ok(a)) { term_printf(t, "edit: no such folder: %s\n", argv[1]); return; }
         app_editor(argv[1] ? a : NULL);
     } else if (!strcmp(c, "open") || !strcmp(c, "run")) {
         if (!argv[1]) { term_printf(t, "%s: which file?\n", c); return; }
         term_path(t, argv[1], a, sizeof(a));
-        if (!fs_exists(a) && c[0] == 'r') { snprintf(b, sizeof(b), DISK_ROOT "/Apps/%s", argv[1]); strlcpy(a, b, sizeof(a)); if (!fs_exists(a)) strlcat(a, ".elf", sizeof(a)); }
-        if (!fs_exists(a)) term_printf(t, "%s: no such file: %s\n", c, argv[1]);
+        if (!term_exists(a) && c[0] == 'r') { snprintf(b, sizeof(b), DISK_ROOT "/Apps/%s", argv[1]); strlcpy(a, b, sizeof(a)); if (!term_exists(a)) strlcat(a, ".elf", sizeof(a)); }
+        if (!term_exists(a)) term_printf(t, "%s: no such file: %s\n", c, argv[1]);
         else if (fs_is_dir(a)) app_files(a);
         else os_open_file(t->win, a);
     } else if (!strcmp(c, "echo")) {
@@ -539,7 +750,7 @@ static void term_paint(widget_t *w, gfx_t *g)
     char prompt[300];
     snprintf(prompt, sizeof(prompt), "%s> %.*s", term_show(t->cwd), t->ilen, t->input);
     int plen = strlen(prompt);
-    int prows = t->scroll ? 0 : plen / T_COLS + 1;
+    int prows = t->scroll ? 0 : gfx_glyphs(prompt, plen) / T_COLS + 1;
     int hist = t->lines[t->head][0] ? t->count : t->count - 1;  // finished lines
     int show = rows - prows;
     int first = hist - show - t->scroll;
@@ -550,12 +761,92 @@ static void term_paint(widget_t *w, gfx_t *g)
         gfx_text(g, 4, y, t->lines[idx], -1, FONT_MONO, RGB222(2, 2, 2));
     }
     if (!t->scroll) {
-        for (int off = 0; off <= plen; off += T_COLS, y += 16) {
-            int n = plen - off > T_COLS ? T_COLS : plen - off;
-            gfx_text(g, 4, y, prompt + off, n, FONT_MONO, C_GREEN);
-            if (off + T_COLS > plen && ui_focused(w) && ui_caret_on()) gfx_fill(g, 4 + n * 8, y + 13, 8, 2, C_GREEN);
+        // the prompt wraps at glyph boundaries, so a line break never cuts an accented letter
+        int off = 0;
+        for (;;) {
+            int gl = 0, pos = off;
+            while (pos < plen && gl < T_COLS) { int b; gfx_glyph(prompt, pos, plen, &b); pos += b; gl++; }
+            gfx_text(g, 4, y, prompt + off, pos - off, FONT_MONO, C_GREEN);
+            if (pos >= plen && ui_focused(w) && ui_caret_on()) gfx_fill(g, 4 + gl * 8, y + 13, 8, 2, C_GREEN);
+            y += 16;
+            if (pos >= plen) break;
+            off = pos;
         }
     }
+}
+
+static const char *const s_term_cmds[] = {
+    "cat", "cd", "clear", "cls", "cp", "del", "df", "dir", "echo", "edit", "exit", "help", "ls", "mem",
+    "mkdir", "mv", "open", "pwd", "rm", "rmdir", "run", "type", "uptime", "ver",
+};
+
+// Tab completes the word at the end of the line: a command for the first word, a file or folder
+// name after it (spelt exactly, like everything else here). One match is filled in, with "/" after a
+// folder; several are filled in as far as they agree, and if that adds nothing they are listed. A
+// name with a space gets an opening quote, closed once a file is complete.
+static void term_complete(term_t *t)
+{
+    t->input[t->ilen] = 0;
+    int start = 0;
+    bool quoted = false, first = true;
+    for (int i = 0; i < t->ilen; i++) {
+        if (t->input[i] == '"') { quoted = !quoted; if (quoted) start = i; }
+        else if (t->input[i] == ' ' && !quoted) start = i + 1;
+    }
+    for (int i = 0; i < start; i++) if (t->input[i] != ' ') { first = false; break; }
+    const char *word = t->input + start + (t->input[start] == '"');
+    const char *slash = strrchr(word, '/');
+    int dlen = slash ? (int)(slash - word) + 1 : 0;           // "Music/Live/" part, kept as typed
+    const char *prefix = word + dlen;
+    int plen = strlen(prefix);
+
+    enum { MAXM = 64 };
+    const char *match[MAXM];
+    bool isdir[MAXM];
+    int nm = 0;
+    fs_entry_t *ents = NULL;
+    if (first && !quoted) {
+        for (int i = 0; i < (int)(sizeof(s_term_cmds) / sizeof(s_term_cmds[0])) && nm < MAXM; i++)
+            if (!strncmp(s_term_cmds[i], prefix, plen)) { match[nm] = s_term_cmds[i]; isdir[nm++] = false; }
+    } else {
+        char dpart[160], dir[300];
+        snprintf(dpart, sizeof(dpart), "%.*s", dlen, word);
+        term_path(t, dpart, dir, sizeof(dir));
+        int n = term_dir(dir) ? fs_list(dir, &ents) : -1;
+        for (int i = 0; i < n && nm < MAXM; i++)
+            if (!strncmp(ents[i].name, prefix, plen)) { match[nm] = ents[i].name; isdir[nm++] = ents[i].is_dir; }
+    }
+    if (nm) {
+        // as far as all the matches agree
+        int common = strlen(match[0]);
+        for (int i = 1; i < nm; i++) {
+            int k = 0;
+            while (k < common && match[i][k] == match[0][k]) k++;
+            common = k;
+        }
+        if (common > plen || nm == 1) {
+            char out[sizeof(t->input)];
+            bool space = memchr(match[0], ' ', common) != NULL || strchr(word, ' ');
+            bool open_q = quoted || space;
+            snprintf(out, sizeof(out), "%.*s%s%.*s%.*s%s", start, t->input, open_q ? "\"" : "", dlen, word,
+                     common, match[0],
+                     nm > 1 ? "" : isdir[0] ? "/" : open_q ? "\" " : " ");
+            strlcpy(t->input, out, sizeof(t->input));
+            t->ilen = strlen(t->input);
+        } else {
+            term_printf(t, "%s> %s\n", term_show(t->cwd), t->input);
+            int col = 0;
+            for (int i = 0; i < nm; i++) {
+                int len = strlen(match[i]) + (isdir[i] ? 1 : 0);
+                if (col && col + len + 2 > T_COLS) { term_puts(t, "\n"); col = 0; }
+                term_printf(t, "%s%s%s", col ? "  " : "", match[i], isdir[i] ? "/" : "");
+                col += len + (col ? 2 : 0);
+            }
+            term_puts(t, "\n");
+        }
+    }
+    free(ents);
+    t->scroll = 0;
 }
 
 static bool term_key(widget_t *w, const event_t *e)
@@ -583,14 +874,21 @@ static bool term_key(widget_t *w, const event_t *e)
         if (!wm_valid(win) || (win->flags & WIN_DEAD)) return true;
         break;
     }
-    case K_BKSP: if (t->ilen) t->ilen--; break;
+    case K_BKSP: if (t->ilen) t->ilen -= gfx_glyph_back(t->input, t->ilen); break;
     case K_UP: strcpy(t->input, t->last); t->ilen = strlen(t->input); break;
     case K_DOWN: t->ilen = 0; break;
     case K_PGUP: t->scroll += 10; if (t->scroll > t->count - 5) t->scroll = t->count > 5 ? t->count - 5 : 0; break;
     case K_PGDN: t->scroll -= 10; if (t->scroll < 0) t->scroll = 0; break;
     case K_ESC: t->ilen = 0; break;
+    case K_TAB: if (e->mods & MOD_SHIFT) return false; term_complete(t); break;
     default:
-        if (e->ch >= 32 && e->ch < 127 && t->ilen < (int)sizeof(t->input) - 1) { t->input[t->ilen++] = e->ch; t->scroll = 0; }
+        if (e->chs[0]) {
+            int need = (int)strlen(e->chs);
+            if (t->ilen + need >= (int)sizeof(t->input)) return false;
+            memcpy(t->input + t->ilen, e->chs, need);
+            t->ilen += need;
+            t->scroll = 0;
+        }
         else return false;
     }
     ui_invalidate(w);
@@ -626,7 +924,7 @@ void app_terminal(const char *arg)
     w->user = t;
     t->win = w;
     t->canvas = ui_canvas(w, 0, 0, T_COLS * 8 + 8, T_ROWS * 16 + 4, &term_ops, true);
-    t->canvas->flags |= WF_WANT_CHARS | WF_WANT_ENTER | WF_WANT_ESC | WF_CARET;
+    t->canvas->flags |= WF_WANT_CHARS | WF_WANT_ENTER | WF_WANT_ESC | WF_WANT_TAB | WF_CARET;
     t->canvas->flags &= ~WF_WANT_KEYUP;
     w->on_resize = term_resize;
     w->on_destroy = term_destroy;

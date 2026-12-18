@@ -1,6 +1,8 @@
 // USB host HID input on the native USB pins (GPIO19/20, wired to a USB-C breakout).
 // Report descriptors are parsed, so keyboards, relative mice and absolute pointers (the
 // JetKVM's mouse reports absolute coordinates) all work, with or without report IDs.
+#include "usb_storage.h"
+#include "display.h"
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -193,9 +195,9 @@ static void handle_report(iface_t *it, const uint8_t *data, size_t len)
                 // An absolute pointer covers what the capture device sees. Our line is 640 active
                 // pixels out of 848; a capture expecting standard timing (active = 80% of the
                 // line) sees the picture centred in 678 pixel widths, 19 on each side.
-                int span = f->kind == F_X ? VGA_ABS_SPAN_X : VGA_H;
+                int span = f->kind == F_X ? VGA_ABS_SPAN_X : SCR_H;
                 int p = (int)(((int64_t)(v - f->lmin) * span) / (range + 1));
-                if (f->kind == F_X) p -= (VGA_ABS_SPAN_X - VGA_W) / 2;
+                if (f->kind == F_X) p -= (VGA_ABS_SPAN_X - SCR_W) / 2;
                 if (f->kind == F_X) ax = p; else ay = p;
                 have_abs = true;
             }
@@ -330,7 +332,7 @@ static void port_watchdog_task(void *arg)
         if (usb_wd_off) continue;
         // "Idle" = no working keyboard or mouse. That covers an empty port, a port stuck after a
         // failed reset, and a device or hub whose enumeration failed (it still counts as attached).
-        if ((s_kbd_count + s_mouse_count) > 0 && !usb_force_cycle) { idle_s = 0; period = 4; continue; }
+        if ((s_kbd_count + s_mouse_count + usb_storage_present()) > 0 && !usb_force_cycle) { idle_s = 0; period = 4; continue; }
         if (++idle_s < period && !usb_force_cycle) continue;
         idle_s = 0;
         usb_force_cycle = 0;
@@ -355,6 +357,7 @@ void usb_input_start(void)
         .callback_arg = NULL,
     };
     ESP_ERROR_CHECK(hid_host_install(&hcfg));
+    usb_storage_start();            // flash drives, next to the keyboard and the mouse
     xTaskCreatePinnedToCore(hid_task, "hid", 4096, NULL, 8, NULL, SYS_CORE);
     xTaskCreatePinnedToCore(port_watchdog_task, "usb_wd", 3072, NULL, 4, NULL, SYS_CORE);
 }
