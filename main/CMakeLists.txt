@@ -1,7 +1,7 @@
 set(ASSET_DIR "assets")
 idf_component_register(SRCS "main.c" "vga.c" "pie.S" "gfx.c" "comp.c" "input.c" "serial.c" "perf.c"
                             "wm.c" "ui.c" "menu.c" "shell.c" "dlg.c" "apps.c" "apps_basic.c"
-                            "storage.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "app_sheet.c" "app_write.c" "net.c" "app_net.c" "app_browser.c" "app_pins.c" "app_hwsettings.c" "joystick.c" "display.c" "lcd.c" "usb_storage.c" "app_pins_bus.c" "png.c" "jpeg.c" "layout_gen.c" "clock.c" "ftpd.c" "app_ftp.c" "img_preview.c" "hw.c" "bvv.c" "video.c"
+                            "storage.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "app_sheet.c" "app_write.c" "net.c" "app_net.c" "app_browser.c" "bevelcss.c" "app_pins.c" "app_hwsettings.c" "joystick.c" "display.c" "lcd.c" "usb_storage.c" "app_pins_bus.c" "png.c" "jpeg.c" "layout_gen.c" "clock.c" "ftpd.c" "app_ftp.c" "img_preview.c" "hw.c" "bvv.c" "video.c"
                             "diag.c" "usb_input.c" "${ASSET_DIR}/assets_gen.c"
                        INCLUDE_DIRS "." "${ASSET_DIR}"
                        REQUIRES esp_lcd esp_driver_pcnt esp_driver_gpio esp_driver_uart esp_psram spi_flash

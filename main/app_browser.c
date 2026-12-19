@@ -1,5 +1,6 @@
 // Browser: a small early-90s style web browser. HTTP and HTTPS, HTML as text, headings, lists,
-// links, preformatted text, rules and simple search forms. No scripts, no style sheets.
+// links, preformatted text, rules and simple search forms. No scripts, no CSS: pages are styled by
+// tiny per-site .bevelcss files (see bevelcss.h), written with the Style menu / edit mode.
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -15,11 +16,14 @@
 #include "fsutil.h"
 #include "png.h"
 #include "img_preview.h"
+#include "bevelcss.h"
+#include <sys/stat.h>
 
 #define MAX_PAGE (2 * 1024 * 1024)
 #define URL_MAX 512
 #define HIST_MAX 24
 #define MARGIN 8
+#define STYLE_DIR DISK_ROOT "/Styles"
 #define WB_FETCH_MAX (600 * 1024)   // Wayback mode: a longer capture is cut here
 #define WB_HTML_MAX  (400 * 1024)   // ... and the simplified page never exceeds this
 
@@ -38,7 +42,7 @@
 #define TH_FETCH_MAX (1024 * 1024)
 enum { TH_NONE = 0, TH_READY, TH_FAIL };
 typedef struct { uint8_t state, w, h; uint8_t *px; char *url; } thumb_t;
-typedef struct { int32_t y; int16_t x, w; uint8_t h, style; int16_t link; uint32_t off; uint16_t len; uint16_t aux; } box_t;   // aux: thumbnail number
+typedef struct { int32_t y; int16_t x, w; uint8_t h, style; int16_t link; uint32_t off; uint16_t len; uint16_t aux; uint8_t tag, fg, bg, ctx; } box_t;   // aux: thumbnail number; tag = BT_* of the innermost styled element, fg/bg = RGB222 or 0xFF, ctx = edit-mode block index
 
 typedef struct {
     window_t *win;
@@ -62,12 +66,23 @@ typedef struct {
     bool pics, th_dirty, th_busy;
     thumb_t th[TH_MAX]; int nth, th_done, th_total;
     uint32_t th_reflow;
+    // .bevelcss styling
+    bc_doc_t *doc; bc_sheet_t sheet;
+    char style_host[64], style_name[64], scope[32];
+    bool style_on, edit, dirty;
+    int sel_box, sel_tag, sel_ctx;
+    char (*sels)[40]; int nsel;
 } browser_t;
 
 static browser_t *s_br;
 static void br_go(browser_t *b, const char *url, bool push);
 static void br_set_status(browser_t *b, const char *s);
 static void br_show_link(browser_t *b);
+static void st_status(browser_t *b);
+static void st_save(browser_t *b);
+static void st_pick(browser_t *b, int dx, int dy);
+static void style_load(browser_t *b, bool force);
+static bool host_of(const char *url, char *host, int n);
 
 // ================================================================ text pool, boxes, links
 
@@ -98,6 +113,7 @@ static box_t *box_add(browser_t *b)
     box_t *x = &b->boxes[b->nbox++];
     memset(x, 0, sizeof(*x));
     x->link = -1;
+    x->fg = x->bg = 0xFF;
     return x;
 }
 
@@ -202,8 +218,36 @@ typedef struct {
     char word[200]; int wlen;
     char form_action[URL_MAX], form_hidden[256];
     bool skip_form;
+    const bc_sheet_t *sh; bool edit;
+    uint8_t tst[10]; int tdepth;
+    uint8_t ctx; struct { char name[10]; uint8_t prev; } cst[24]; int cdepth;
     int img_n;                  // pictures met so far (their thumbnail numbers)
 } lay_t;
+
+// ---- sheet lookups over the open-element stack (innermost wins, then the page defaults)
+static bool st_flag(const lay_t *L, uint8_t bit, bool base)
+{
+    if (!L->sh) return base;
+    for (int i = L->tdepth - 1; i >= 0; i--) {
+        const bc_props_t *p = &L->sh->t[L->tst[i]];
+        if (p->set & bit) return (p->val & bit) != 0;
+    }
+    if (L->sh->t[BT_PAGE].set & bit) return (L->sh->t[BT_PAGE].val & bit) != 0;
+    return base;
+}
+
+static void st_colors(const lay_t *L, uint8_t *fg, uint8_t *bg)
+{
+    *fg = *bg = 0xFF;
+    if (!L->sh) return;
+    bool lk = L->link >= 0;     // link text only takes the colour of the 'a' rule
+    for (int i = L->tdepth - 1; i >= 0 && (*fg == 0xFF || *bg == 0xFF); i--) {
+        const bc_props_t *p = &L->sh->t[L->tst[i]];
+        if (*fg == 0xFF && (p->set & BC_FG) && (!lk || L->tst[i] == BT_A)) *fg = p->fg;
+        if (*bg == 0xFF && (p->set & BC_BG)) *bg = p->bg;
+    }
+    if (*fg == 0xFF && !lk && (L->sh->t[BT_PAGE].set & BC_FG)) *fg = L->sh->t[BT_PAGE].fg;
+}
 
 static int style_font(uint8_t st) { return (st & ST_MONO) ? FONT_MONO : (st & (ST_BOLD | ST_BIG)) ? FONT_UI_BOLD : FONT_UI; }
 static int style_h(uint8_t st) { return (st & ST_BIG) ? 28 : (st & ST_MONO) ? 16 : 15; }
@@ -243,6 +287,9 @@ static void lay_box(lay_t *L, const char *s, int n, uint8_t st, int forced_w)
     if (off < 0) { L->b->nbox--; return; }
     x->x = L->x + sp; x->w = w; x->h = style_h(st); x->style = st; x->link = L->link;
     x->off = off; x->len = n;
+    x->tag = L->tdepth ? L->tst[L->tdepth - 1] : BT_TEXT;
+    x->ctx = L->ctx;
+    st_colors(L, &x->fg, &x->bg);
     if (x->h > L->line_h) L->line_h = x->h;
     L->x += sp + w;
     L->space = false;
@@ -275,7 +322,7 @@ static void lay_thumb(lay_t *L, int w, int h, int idx)
 
 static uint8_t cur_style(lay_t *L)
 {
-    return (L->bold ? ST_BOLD : 0) | (L->mono || L->pre ? ST_MONO : 0) | (L->big ? ST_BIG : 0) | (L->link >= 0 ? ST_LINK : 0) |
+    return (st_flag(L, BC_BOLD, L->bold > 0) ? ST_BOLD : 0) | (L->mono || L->pre ? ST_MONO : 0) | (st_flag(L, BC_BIG, L->big > 0) ? ST_BIG : 0) | (L->link >= 0 ? ST_LINK : 0) |
            (L->dim ? ST_DIM : 0);
 }
 
@@ -692,7 +739,7 @@ done:
 #undef PUTS
 }
 
-static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
+static void lay_tag_base(lay_t *L, const char *tag, int n, bool closing)
 {
     int nl = 0;
     while (nl < n && (isalnum((unsigned char)tag[nl]))) nl++;
@@ -854,6 +901,111 @@ static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
     }
 }
 
+// ================================================================ .bevelcss in the layout
+
+static void ts_push(lay_t *L, int id)
+{
+    bool soft = id == BT_P || id == BT_LI || id == BT_TD || id == BT_TH;    // often left unclosed
+    if (soft && L->tdepth && L->tst[L->tdepth - 1] == id) return;
+    if (L->tdepth < (int)sizeof(L->tst)) L->tst[L->tdepth++] = id;
+}
+
+static void ts_pop(lay_t *L, int id)
+{
+    for (int i = L->tdepth - 1; i >= 0; i--) if (L->tst[i] == id) { L->tdepth = i; return; }
+}
+
+static void ts_end_blocks(lay_t *L)
+{
+    while (L->tdepth) {
+        int t = L->tst[L->tdepth - 1];
+        if (t == BT_P || t == BT_LI || t == BT_TD || t == BT_TH) L->tdepth--; else break;
+    }
+}
+
+static void lay_rule(lay_t *L)
+{
+    lay_flush_word(L); lay_block(L, 2);
+    box_t *x = box_add(L->b);
+    if (x) { x->x = L->indent; x->w = L->width - L->indent; x->h = 8; x->style = ST_HR; x->y = L->y; }
+    L->line_h = 8; L->x = L->indent + 1; lay_newline(L, false);
+}
+
+// Edit mode: remember "tag.class" / "tag#id" of the enclosing blocks so a click can offer "hide this block".
+static int sel_index(browser_t *b, const char *sel)
+{
+    if (!b->sels) { b->sels = heap_caps_calloc(255, 40, MALLOC_CAP_SPIRAM); if (!b->sels) return 0; }
+    for (int i = 0; i < b->nsel; i++) if (!strcmp(b->sels[i], sel)) return i + 1;
+    if (b->nsel >= 254) return 0;
+    strlcpy(b->sels[b->nsel], sel, 40);
+    return ++b->nsel;
+}
+
+static void lay_ctx(lay_t *L, const char *tag, int n, int nl, bool closing)
+{
+    if (!tag_in(tag, nl, "div table section nav aside header footer ul ol figure form span sup")) return;
+    if (closing) {
+        for (int i = L->cdepth - 1; i >= 0; i--)
+            if ((int)strlen(L->cst[i].name) == nl && !strncasecmp(L->cst[i].name, tag, nl)) { L->ctx = L->cst[i].prev; L->cdepth = i; return; }
+        return;
+    }
+    if (n > 0 && tag[n - 1] == '/') return;
+    if (L->cdepth >= 24 || nl >= (int)sizeof(L->cst[0].name)) return;
+    memcpy(L->cst[L->cdepth].name, tag, nl); L->cst[L->cdepth].name[nl] = 0;
+    L->cst[L->cdepth].prev = L->ctx;
+    L->cdepth++;
+    char cls[64], id[40], sel[40];
+    get_attr(tag, n, "class", cls, sizeof(cls));
+    get_attr(tag, n, "id", id, sizeof(id));
+    char *sp = strchr(cls, ' '); if (sp) *sp = 0;
+    int k = 0;
+    for (; k < nl; k++) sel[k] = tolower((unsigned char)tag[k]);
+    if (cls[0] && strlen(cls) < 24) snprintf(sel + k, sizeof(sel) - k, ".%s", cls);
+    else if (id[0] && strlen(id) < 24) snprintf(sel + k, sizeof(sel) - k, "#%s", id);
+    else return;
+    int ix = sel_index(L->b, sel);
+    if (ix) L->ctx = ix;
+}
+
+// Styled elements: spacing / rules around them and the open-element stack. Colours, bold and big are read
+// from that stack when a word is laid out (lay_box, cur_style).
+static void lay_tag(lay_t *L, const char *tag, int n, bool closing)
+{
+    int nl = 0;
+    while (nl < n && isalnum((unsigned char)tag[nl])) nl++;
+    if (!nl) return;
+    if (L->edit) lay_ctx(L, tag, n, nl, closing);
+    int bt = L->sh ? bc_tag_id(tag, nl) : -1;
+    if (bt < BT_H1) bt = -1;
+    const bc_props_t *p = bt >= 0 ? &L->sh->t[bt] : NULL;
+    if (bt >= 0 && !closing) {
+        lay_flush_word(L);
+        if (p->set & BC_GAP) lay_block(L, p->gap);
+        if ((p->set & BC_LB) && (p->val & BC_LB)) lay_rule(L);
+    }
+    lay_tag_base(L, tag, n, closing);
+    if (bt >= 0) {
+        if (!closing) ts_push(L, bt);
+        else { ts_pop(L, bt); if ((p->set & BC_LA) && (p->val & BC_LA)) lay_rule(L); }
+    }
+    if (closing && L->sh && tag_in(tag, nl, "ul ol table tr dl")) ts_end_blocks(L);
+}
+
+// Does this opening tag start an element the sheet hides? Void tags are just skipped; otherwise the
+// name and kind are stored so the layout loop can skip to the matching close.
+static bool hide_start(const bc_sheet_t *sh, const char *tag, int n, int nl, char *name, int *hn, bool *soft)
+{
+    char cls[96], id[48];
+    get_attr(tag, n, "class", cls, sizeof(cls));
+    get_attr(tag, n, "id", id, sizeof(id));
+    if (!bc_hide_match(sh, tag, nl, cls, id)) return false;
+    if (nl >= 12 || (n > 0 && tag[n - 1] == '/') || tag_in(tag, nl, "br hr img input meta link wbr col area base param source track")) return true;
+    memcpy(name, tag, nl); name[nl] = 0;
+    *hn = nl;
+    *soft = tag_in(tag, nl, "p li td th tr dt dd option");
+    return true;
+}
+
 static void page_layout(browser_t *b, int width)
 {
     page_free_layout(b);
@@ -862,6 +1014,9 @@ static void page_layout(browser_t *b, int width)
     lay_t *L = calloc(1, sizeof(lay_t));
     if (!L) return;
     L->b = b; L->width = width - MARGIN; L->indent = MARGIN; L->x = MARGIN; L->y = MARGIN; L->link = -1;
+    L->sh = b->style_on ? &b->sheet : NULL;
+    L->edit = b->edit;
+    b->nsel = 0;
     const char *s = b->src;
     int n = b->src_len;
     if (!s) n = 0;
@@ -871,11 +1026,12 @@ static void page_layout(browser_t *b, int width)
     } else {
         int i = 0;
         const char *skip_until = NULL;      // inside <script>, <style>, ...
+        char hid[12]; int hid_n = 0, hid_d = 0; bool hid_soft = false;   // inside an element hidden by the sheet
         while (i < n) {
             if (s[i] != '<') {
                 int j = i;
                 while (j < n && s[j] != '<') j++;
-                if (!skip_until) lay_text(L, s + i, j - i);
+                if (!skip_until && !hid_n) lay_text(L, s + i, j - i);
                 i = j;
                 continue;
             }
@@ -904,6 +1060,15 @@ static void page_layout(browser_t *b, int width)
                 static const char *const names[] = {"script", "style", "svg", "select", "template", "iframe", "noscript", "object", "canvas", "video", "audio"};
                 for (int t = 0; t < 11; t++) if (tag_is(s + j, nl, names[t])) skip_until = names[t];
                 if (k > j && s[k - 1] == '/') skip_until = NULL;   // self-closed
+            } else if (hid_n) {
+                if (nl == hid_n && !strncasecmp(s + j, hid, nl)) {
+                    bool selfc = k > j && s[k - 1] == '/';
+                    if (closing) { if (--hid_d <= 0) hid_n = 0; }
+                    else if (hid_soft) { hid_n = 0; continue; }       // unclosed <p>/<li>: this tag ends it; parse it again
+                    else if (!selfc) hid_d++;
+                }
+            } else if (L->sh && L->sh->nhide && !closing && hide_start(L->sh, s + j, k - j, nl, hid, &hid_n, &hid_soft)) {
+                hid_d = 1;
             } else {
                 lay_tag(L, s + j, k - j, closing);
             }
@@ -1097,7 +1262,8 @@ static void big_text(gfx_t *g, int x, int y, const char *s, int n, uint8_t col)
 static void view_paint(widget_t *w, gfx_t *g)
 {
     browser_t *b = w->win->user;
-    gfx_fill(g, 0, 0, w->r.w, w->r.h, C_WHITE);
+    uint8_t pbg = (b->style_on && (b->sheet.t[BT_PAGE].set & BC_BG)) ? b->sheet.t[BT_PAGE].bg : C_WHITE;
+    gfx_fill(g, 0, 0, w->r.w, w->r.h, pbg);
     ui_draw_sunken(g, 0, 0, w->r.w, w->r.h);
     b->sb.total = b->doc_h; b->sb.page = view_h(b); b->sb.pos = b->scroll;
     rect_t sr = {w->r.w - 2 - SCROLL_W, 2, SCROLL_W, w->r.h - 4};
@@ -1135,7 +1301,16 @@ static void view_paint(widget_t *w, gfx_t *g)
             if (sel) gfx_dotted(g, px - 1, py - 1, x->w + 2, x->h + 2, foc ? C_BLACK : C_DKGREY);
             continue;
         }
+        if (x->bg != 0xFF && !sel) {
+            bool first = i == 0 || b->boxes[i - 1].y != x->y;
+            if (x->tag >= BT_H1 && x->tag <= BT_H3) { if (first) gfx_fill(g, 2, py - 1, view_w(b), x->h + 2, x->bg); }   // heading band
+            else if (!first && b->boxes[i - 1].bg == x->bg && b->boxes[i - 1].x < x->x) {
+                int fx = 2 + b->boxes[i - 1].x + b->boxes[i - 1].w;
+                gfx_fill(g, fx, py, px + x->w - fx, x->h, x->bg);
+            } else gfx_fill(g, px, py, x->w, x->h, x->bg);
+        }
         uint8_t col = (x->style & ST_LINK) ? C_BLUE : (x->style & ST_DIM) ? C_DKGREY : C_BLACK;
+        if (x->fg != 0xFF) col = x->fg;
         // words of one link on one line are joined: the gap gets the underline / highlight too
         int gap = 0;
         if (i > 0 && x->link >= 0 && b->boxes[i - 1].link == x->link && b->boxes[i - 1].y + b->boxes[i - 1].h == x->y + x->h &&
@@ -1146,6 +1321,7 @@ static void view_paint(widget_t *w, gfx_t *g)
         if (x->style & ST_BIG) big_text(g, px, py + 2, t, x->len, col);
         else gfx_text(g, px, py + (x->style & ST_MONO ? 0 : 1), t, x->len, style_font(x->style), col);
         if ((x->style & ST_LINK) && !(x->style & ST_BIG)) gfx_hline(g, px, py + (x->style & ST_MONO ? 14 : 12), x->w, col);
+        if (b->edit && i == b->sel_box) gfx_dotted(g, px - 1, py - 1, x->w + 2, x->h + 2, C_RED);
     }
     gfx_restore(g, &st);
 }
@@ -1154,6 +1330,7 @@ static void br_set_status(browser_t *b, const char *s) { ui_set_text(b->status, 
 
 static void br_show_link(browser_t *b)
 {
+    if (b->edit) { st_status(b); return; }
     if (b->focus_link >= 0 && b->focus_link < b->nlinks) {
         const char *u = b->links[b->focus_link];
         if (!strncmp(u, "thumb:", 6)) {
@@ -1246,7 +1423,7 @@ static bool view_key(widget_t *w, const event_t *e)
         br_focus_link(b, n);
         return true;
     }
-    case K_ENTER: case K_KP_ENTER: br_follow(b, b->focus_link); return true;
+    case K_ENTER: case K_KP_ENTER: if (!b->edit) br_follow(b, b->focus_link); return true;
     default: return false;
     }
     br_clamp(b);
@@ -1268,6 +1445,7 @@ static void view_mouse(widget_t *w, int type, int x, int y, int btn, int clicks)
     }
     if (type != EV_MOUSE_DOWN && type != EV_MOUSE_MOVE) return;
     int dy = y - 2 + b->scroll, dx = x - 2;
+    if (b->edit) { if (type == EV_MOUSE_DOWN && btn == BTN_LEFT) st_pick(b, dx, dy); return; }
     int hit = -1, thumb_box = -1;
     for (int i = first_box_at(b, dy - TH_SIZE - 4); i < b->nbox; i++) {
         box_t *bx = &b->boxes[i];
@@ -1298,7 +1476,7 @@ static const canvas_ops_t view_ops = {view_paint, view_key, view_mouse};
 static const char s_home[] =
     "<title>Home</title><h1>Bevel Browser</h1>"
     "<p>A small web browser for a small computer. It shows text, headings, lists and links. It does not run scripts or "
-    "style sheets, so it works best with simple pages.</p>"
+    "web style sheets; pages are styled by small .bevelcss files you make yourself.</p>"
     "<h3>Places that work well</h3><ul>"
     "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web; results and pages are simplified for old computers</li>"
     "<li><a href=\"https://text.npr.org/\">NPR text edition</a> - news as plain text</li>"
@@ -1314,7 +1492,8 @@ static const char s_home[] =
     "<li><b>Arrows</b>, <b>PgUp</b>, <b>PgDn</b>, <b>Space</b>: scroll</li>"
     "<li><b>Ctrl+L</b> or <b>F6</b>: type an address, or words to search for</li>"
     "<li><b>Backspace</b> or <b>Alt+Left</b>: back. <b>Alt+Right</b>: forward. <b>Alt+Home</b>: this page</li>"
-    "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li></ul>"
+    "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li>"
+    "<li><b>Ctrl+E</b>: style edit mode (Style menu): colours, rules, hide blocks, save as .bevelcss</li></ul>"
     "<hr><p>Network: open <b>Network</b> in the Bevel menu to join a Wi-Fi network.</p>";
 
 static const char s_home_wb[] =
@@ -1335,7 +1514,8 @@ static void br_set_page(browser_t *b, char *src, int len, bool plain)
     thumbs_free(b);
     free(b->src);
     b->src = src; b->src_len = len; b->plain = plain;
-    b->scroll = 0; b->focus_link = -1;
+    b->scroll = 0; b->focus_link = -1; b->sel_box = -1;
+    style_load(b, false);
     page_layout(b, view_w(b));
     char t[140];
     if (b->wb) { char d[24]; wb_fmt(b->wb_ts[0] ? b->wb_ts : b->wb_date, d, sizeof(d)); snprintf(t, sizeof(t), "%s - Wayback %s", b->title[0] ? b->title : b->url, d); }
@@ -1512,6 +1692,15 @@ static void br_go(browser_t *b, const char *url_in, bool push)
     } else snprintf(url, sizeof(url), "http://%s", url_in);
     for (char *c = url; *c; c++) if (*c == ' ') *c = '+';
 
+    if (b->dirty) {         // unsaved style edits are about to be lost
+        char nh[64];
+        if (!host_of(url, nh, sizeof(nh)) || strcmp(nh, b->style_host)) {
+            int r = msgbox(b->win, "Style", "The style of this site has unsaved changes.\nSave it before leaving?", MB_ASK, MB_YESNOCANCEL);
+            if (r == ID_CANCEL) return;
+            if (r == ID_YES) st_save(b);
+            b->dirty = false;
+        }
+    }
     b->cancel = true;       // any load in flight is abandoned
     thumbs_cancel();
     b->th_busy = false;
@@ -1588,9 +1777,236 @@ static void br_back(browser_t *b) { if (b->hpos > 0) { b->hpos--; br_go(b, b->hi
 static void br_forward(browser_t *b) { if (b->hpos < b->hlen - 1) { b->hpos++; br_go(b, b->hist[b->hpos], false); } }
 static void br_reload(browser_t *b) { if (b->loading) br_stop(b); else { char u[URL_MAX]; strlcpy(u, b->url, sizeof(u)); br_go(b, u, false); } }
 
+// ================================================================ .bevelcss: loading, saving, edit mode
+
+static bool host_of(const char *url, char *host, int n)
+{
+    const char *p;
+    if (!strncasecmp(url, "http://", 7)) p = url + 7; else if (!strncasecmp(url, "https://", 8)) p = url + 8; else return false;
+    int i = 0;
+    while (*p && *p != '/' && *p != '?' && *p != '#' && *p != ':' && i < n - 1) host[i++] = tolower((unsigned char)*p++);
+    host[i] = 0;
+    return i > 0;
+}
+
+static const char *path_of(const char *url)
+{
+    const char *p = strstr(url, "://");
+    const char *s = p ? strchr(p + 3, '/') : NULL;
+    return s ? s : "/";
+}
+
+// Read the style file of this site: <host>.bevelcss, then each parent domain down to two labels
+// (en.m.wikipedia.org -> m.wikipedia.org -> wikipedia.org), else a shipped preset. The sheet is then
+// resolved for the path of the current URL.
+static void style_load(browser_t *b, bool force)
+{
+    char host[64];
+    if (!host_of(b->url, host, sizeof(host))) { memset(&b->sheet, 0, sizeof(b->sheet)); return; }    // about:, file:
+    if (!b->doc) b->doc = heap_caps_calloc(1, sizeof(bc_doc_t), MALLOC_CAP_SPIRAM);
+    if (!b->doc) { memset(&b->sheet, 0, sizeof(b->sheet)); return; }
+    if (force || strcmp(host, b->style_host)) {
+        strlcpy(b->style_host, host, sizeof(b->style_host));
+        b->doc->n = 0; b->style_name[0] = 0; b->dirty = false;
+        for (const char *h = host;;) {
+            char path[128];
+            snprintf(path, sizeof(path), STYLE_DIR "/%s.bevelcss", h);
+            int n = 0;
+            char *txt = fs_read_all(path, &n);
+            const char *src = txt;
+            if (!src) { src = bc_builtin(h); n = src ? (int)strlen(src) : 0; }
+            if (src) { bc_parse(b->doc, src, n); strlcpy(b->style_name, h, sizeof(b->style_name)); free(txt); break; }
+            const char *dot = strchr(h, '.');
+            if (!dot || !strchr(dot + 1, '.')) break;
+            h = dot + 1;
+        }
+    }
+    bc_resolve(b->doc, path_of(b->url), &b->sheet);
+}
+
+static void br_restyle(browser_t *b)
+{
+    if (!b->src) return;
+    style_load(b, false);
+    int64_t frac = b->doc_h > 0 ? (int64_t)b->scroll * 1000 / b->doc_h : 0;
+    b->sel_box = -1; b->focus_link = -1;
+    page_layout(b, view_w(b));
+    b->scroll = (int)(frac * b->doc_h / 1000);
+    br_clamp(b);
+    ui_invalidate(b->view);
+}
+
+static void st_status(browser_t *b)
+{
+    char s[128];
+    snprintf(s, sizeof(s), "EDIT  element: %s   block: %s   scope: %s%s", bc_tag_name(b->sel_tag),
+             b->sel_ctx > 0 && b->sel_ctx <= b->nsel ? b->sels[b->sel_ctx - 1] : "-", b->scope, b->dirty ? "   (unsaved)" : "");
+    br_set_status(b, s);
+}
+
+static void st_pick(browser_t *b, int dx, int dy)
+{
+    b->sel_box = -1; b->sel_tag = BT_PAGE; b->sel_ctx = 0;
+    for (int i = first_box_at(b, dy - 30); i < b->nbox; i++) {
+        box_t *x = &b->boxes[i];
+        if (x->y > dy) break;
+        if (dx >= x->x && dx < x->x + x->w && dy >= x->y && dy < x->y + x->h) {
+            b->sel_box = i; b->sel_tag = x->tag == BT_TEXT ? BT_PAGE : x->tag; b->sel_ctx = x->ctx;
+            break;
+        }
+    }
+    st_status(b);
+    ui_invalidate(b->view);
+}
+
+static bool st_ready(browser_t *b)
+{
+    if (b->doc && b->style_host[0]) return true;
+    msgbox(b->win, "Style", "Styles work on web pages (http / https).", MB_INFO, MB_OK);
+    return false;
+}
+
+static void st_changed(browser_t *b)
+{
+    b->dirty = true;
+    br_restyle(b);
+    st_status(b);
+}
+
+static void st_edit_toggle(browser_t *b)
+{
+    if (!b->edit) {
+        if (!st_ready(b)) return;
+        b->edit = true; b->style_on = true; b->sel_tag = BT_PAGE; b->sel_ctx = 0;
+    } else b->edit = false;
+    br_restyle(b);
+    br_show_link(b);
+}
+
+static void st_color(browser_t *b, uint8_t bit)
+{
+    if (!st_ready(b)) return;
+    char buf[24] = "";
+    if (!inputbox(b->win, bit == BC_BG ? "Background colour" : "Text colour", "RGB, 0-3 each (e.g. 332), or a name. Empty = none:", buf, sizeof(buf))) return;
+    const char *sel = bc_tag_name(b->sel_tag);
+    if (!buf[0]) bc_unset(b->doc, b->scope, sel, bit);
+    else {
+        bc_props_t p = {0};
+        uint8_t c;
+        if (!bc_color(buf, strlen(buf), &c)) { msgbox(b->win, "Style", "Not a colour. Use three digits 0-3 (R G B), e.g. 003, or a name like cream, navy, white.", MB_WARN, MB_OK); return; }
+        p.set = bit; p.bg = p.fg = c;
+        bc_set(b->doc, b->scope, sel, &p);
+    }
+    st_changed(b);
+}
+
+static void st_toggle(browser_t *b, uint8_t bit)
+{
+    if (!st_ready(b)) return;
+    int t = b->sel_tag;
+    if (t == BT_PAGE && (bit & (BC_LB | BC_LA))) { msgbox(b->win, "Style", "Click a heading, paragraph, link... first.", MB_INFO, MB_OK); return; }
+    const bc_props_t *cur = &b->sheet.t[t];
+    bool on = (cur->set & bit) && (cur->val & bit);
+    bc_props_t p = {0};
+    p.set = bit; p.val = on ? 0 : bit;
+    bc_set(b->doc, b->scope, bc_tag_name(t), &p);
+    st_changed(b);
+}
+
+static void st_gap(browser_t *b)
+{
+    if (!st_ready(b)) return;
+    if (b->sel_tag == BT_PAGE) { msgbox(b->win, "Style", "Click a heading, paragraph, link... first.", MB_INFO, MB_OK); return; }
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", (b->sheet.t[b->sel_tag].set & BC_GAP) ? b->sheet.t[b->sel_tag].gap : 0);
+    if (!inputbox(b->win, "Space above", "Pixels above this element (0-60):", buf, sizeof(buf))) return;
+    bc_props_t p = {0};
+    p.set = BC_GAP; p.gap = atoi(buf) < 0 ? 0 : atoi(buf) > 60 ? 60 : atoi(buf);
+    bc_set(b->doc, b->scope, bc_tag_name(b->sel_tag), &p);
+    st_changed(b);
+}
+
+static void st_hide(browser_t *b, bool ask)
+{
+    if (!st_ready(b)) return;
+    char sel[32] = "";
+    if (b->sel_ctx > 0 && b->sel_ctx <= b->nsel) strlcpy(sel, b->sels[b->sel_ctx - 1], sizeof(sel));
+    if (ask || !sel[0]) {
+        if (!inputbox(b->win, "Hide", "Hide elements matching (tag, tag.class, tag#id, .class):", sel, sizeof(sel)) || !sel[0]) return;
+    } else {
+        char m[120];
+        snprintf(m, sizeof(m), "Hide every block matching %s?\nThis whole block disappears from this site's pages.", sel);
+        if (msgbox(b->win, "Hide block", m, MB_ASK, MB_YESNO) != ID_YES) return;
+    }
+    if (strchr(sel, ' ') || !strcasecmp(sel, "body") || !strcasecmp(sel, "html") || !strcasecmp(sel, "page")) { msgbox(b->win, "Style", "That selector is not allowed.", MB_WARN, MB_OK); return; }
+    bc_props_t p = {0};
+    p.set = BC_HIDE; p.val = BC_HIDE;
+    bc_set(b->doc, b->scope, sel, &p);
+    b->sel_ctx = 0;
+    st_changed(b);
+}
+
+static void st_scope(browser_t *b)
+{
+    char buf[32];
+    strlcpy(buf, b->scope, sizeof(buf));
+    if (!inputbox(b->win, "Scope", "Pages the next edits apply to (path, * = anything), e.g. /* or /wiki/*:", buf, sizeof(buf))) return;
+    if (buf[0] != '/') { msgbox(b->win, "Style", "The scope must start with /", MB_WARN, MB_OK); return; }
+    strlcpy(b->scope, buf, sizeof(b->scope));
+    st_status(b);
+}
+
+static void st_save(browser_t *b)
+{
+    if (!st_ready(b)) return;
+    char name[64];
+    if (b->style_name[0]) strlcpy(name, b->style_name, sizeof(name));
+    else strlcpy(name, !strncmp(b->style_host, "www.", 4) ? b->style_host + 4 : b->style_host, sizeof(name));
+    if (!inputbox(b->win, "Save style", "Domain this style is for (e.g. wikipedia.org):", name, sizeof(name)) || !name[0]) return;
+    int hl = strlen(b->style_host), nl = strlen(name);
+    bool ok = fs_valid_name(name) && nl <= hl && !strcmp(b->style_host + hl - nl, name) && (nl == hl || b->style_host[hl - nl - 1] == '.');
+    if (!ok) { msgbox(b->win, "Style", "That domain does not match this site, so the style would never be used.", MB_WARN, MB_OK); return; }
+    char *buf = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM);
+    if (!buf) return;
+    int n = bc_serialize(b->doc, buf, 16384);
+    char path[128];
+    snprintf(path, sizeof(path), STYLE_DIR "/%s.bevelcss", name);
+    mkdir(STYLE_DIR, 0777);
+    FILE *f = n > 0 ? fopen(path, "wb") : NULL;
+    bool done = f && fwrite(buf, 1, n, f) == (size_t)n;
+    if (f) fclose(f);
+    free(buf);
+    if (!done) { msgbox(b->win, "Style", "The style could not be saved.", MB_ERROR, MB_OK); return; }
+    strlcpy(b->style_name, name, sizeof(b->style_name));
+    b->dirty = false;
+    br_set_status(b, "Style saved");
+}
+
+static void st_clear(browser_t *b)
+{
+    if (!st_ready(b)) return;
+    if (msgbox(b->win, "Style", "Forget the style of this site and go back to the default?", MB_ASK, MB_YESNO) != ID_YES) return;
+    if (b->style_name[0]) { char path[128]; snprintf(path, sizeof(path), STYLE_DIR "/%s.bevelcss", b->style_name); remove(path); }
+    style_load(b, true);
+    br_restyle(b);
+    br_show_link(b);
+}
+
+static void st_open_file(browser_t *b)
+{
+    if (!st_ready(b)) return;
+    if (b->dirty) st_save(b);
+    if (!b->style_name[0] || b->dirty) return;
+    char path[128];
+    snprintf(path, sizeof(path), STYLE_DIR "/%s.bevelcss", b->style_name);
+    if (fs_exists(path)) app_editor(path);
+}
+
 // ================================================================ window
 
-enum { BC_PICS = 200, BC_OPEN = 1, BC_HOME, BC_BACK, BC_FWD, BC_RELOAD, BC_STOP, BC_NETWORK, BC_CLOSE, BC_SOURCE, BC_DATE, BC_BM = 100 };
+enum { BC_PICS = 200, BC_OPEN = 1, BC_HOME, BC_BACK, BC_FWD, BC_RELOAD, BC_STOP, BC_NETWORK, BC_CLOSE, BC_SOURCE, BC_DATE, BC_BM = 100,
+       BC_ST_EDIT = 300, BC_ST_ON, BC_ST_BG, BC_ST_FG, BC_ST_BOLD, BC_ST_BIG, BC_ST_LB, BC_ST_LA, BC_ST_GAP, BC_ST_HIDE, BC_ST_HIDESEL,
+       BC_ST_SCOPE, BC_ST_SAVE, BC_ST_CLEAR, BC_ST_FILE };
 static const char *const s_bm_urls[] = {"http://frogfind.com/", "https://text.npr.org/", "https://lite.cnn.com/", "http://wttr.in/?0AT",
     "https://en.m.wikipedia.org/wiki/Special:Random", "http://info.cern.ch/hypertext/WWW/TheProject.html"};
 
@@ -1632,6 +2048,21 @@ static void br_command(window_t *w, int cmd)
             if (f) { fwrite(b->src, 1, b->src_len, f); fclose(f); app_editor(DISK_ROOT "/Documents/page-source.txt"); }
         }
         break;
+    case BC_ST_EDIT: st_edit_toggle(b); break;
+    case BC_ST_ON: b->style_on = !b->style_on; if (!b->style_on) b->edit = false; br_restyle(b); br_show_link(b); break;
+    case BC_ST_BG: st_color(b, BC_BG); break;
+    case BC_ST_FG: st_color(b, BC_FG); break;
+    case BC_ST_BOLD: st_toggle(b, BC_BOLD); break;
+    case BC_ST_BIG: st_toggle(b, BC_BIG); break;
+    case BC_ST_LB: st_toggle(b, BC_LB); break;
+    case BC_ST_LA: st_toggle(b, BC_LA); break;
+    case BC_ST_GAP: st_gap(b); break;
+    case BC_ST_HIDE: st_hide(b, false); break;
+    case BC_ST_HIDESEL: st_hide(b, true); break;
+    case BC_ST_SCOPE: st_scope(b); break;
+    case BC_ST_SAVE: st_save(b); break;
+    case BC_ST_CLEAR: st_clear(b); break;
+    case BC_ST_FILE: st_open_file(b); break;
     default:
         if (cmd >= BC_BM && cmd < BC_BM + 6) br_go(b, s_bm_urls[cmd - BC_BM], true);
     }
@@ -1644,6 +2075,9 @@ static int br_menu_state(window_t *w, int cmd)
     if (cmd == BC_FWD) return b->hpos < b->hlen - 1 ? 0 : MI_DISABLED;
     if (cmd == BC_STOP) return b->loading || b->th_busy ? 0 : MI_DISABLED;
     if (cmd == BC_PICS) return b->pics ? MI_CHECKED : 0;
+    if (cmd == BC_ST_EDIT) return b->edit ? MI_CHECKED : 0;
+    if (cmd == BC_ST_ON) return b->style_on ? MI_CHECKED : 0;
+    if (cmd >= BC_ST_BG && cmd <= BC_ST_HIDESEL) return b->edit ? 0 : MI_DISABLED;
     return 0;
 }
 
@@ -1652,6 +2086,7 @@ static bool br_key(window_t *w, const event_t *e)
     browser_t *b = w->user;
     bool ctrl = e->mods & MOD_CTRL, alt = e->mods & MOD_ALT;
     if (ctrl && !alt && e->key == K_L) { br_command(w, BC_OPEN); return true; }
+    if (ctrl && !alt && e->key == K_E) { br_command(w, BC_ST_EDIT); return true; }
     if (!ctrl && !alt && e->key == K_F6) { br_command(w, BC_OPEN); return true; }
     if (ctrl && !alt && e->key == K_D && b->wb) { wb_change_date(b); return true; }
     if (!ctrl && !alt && e->key == K_F5) { br_reload(b); return true; }
@@ -1714,7 +2149,7 @@ static void br_destroy(window_t *w)
     timer_del(b->timer);
     thumbs_free(b);
     page_free_layout(b);
-    free(b->links); free(b->boxes); free(b->text); free(b->src); free(b->img);
+    free(b->links); free(b->boxes); free(b->text); free(b->src); free(b->doc); free(b->sels); free(b->img);
     for (int i = 0; i < HIST_MAX; i++) free(b->hist[i]);
     s_br = NULL;
     free(b);
@@ -1747,12 +2182,32 @@ static const menu_item_t bm_marks[] = {
     {"The f&irst web page", BC_BM + 5, NULL, NULL, 0},
     {NULL, 0, NULL, NULL, 0},
 };
-static const menu_item_t bm_bar[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
+static const menu_item_t bm_style[] = {
+    {"&Edit mode\tCtrl+E", BC_ST_EDIT, NULL, NULL, 0},
+    {"&Use site style", BC_ST_ON, NULL, NULL, 0},
+    {"-", 0, NULL, NULL, 0},
+    {"&Background colour...", BC_ST_BG, NULL, NULL, 0},
+    {"&Text colour...", BC_ST_FG, NULL, NULL, 0},
+    {"Bol&d on/off", BC_ST_BOLD, NULL, NULL, 0},
+    {"Bi&g text on/off", BC_ST_BIG, NULL, NULL, 0},
+    {"Line &above on/off", BC_ST_LB, NULL, NULL, 0},
+    {"Line be&low on/off", BC_ST_LA, NULL, NULL, 0},
+    {"&Space above...", BC_ST_GAP, NULL, NULL, 0},
+    {"&Hide this block...", BC_ST_HIDE, NULL, NULL, 0},
+    {"Hide selecto&r...", BC_ST_HIDESEL, NULL, NULL, 0},
+    {"-", 0, NULL, NULL, 0},
+    {"Sc&ope...", BC_ST_SCOPE, NULL, NULL, 0},
+    {"Sa&ve style...", BC_ST_SAVE, NULL, NULL, 0},
+    {"&Clear site style...", BC_ST_CLEAR, NULL, NULL, 0},
+    {"Open style &file", BC_ST_FILE, NULL, &icon16_text, 0},
+    {NULL, 0, NULL, NULL, 0},
+};
+static const menu_item_t bm_bar[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Style", 0, bm_style, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
 static const menu_item_t bm_wayback[] = {
     {"Change &date...\tCtrl+D", BC_DATE, NULL, NULL, 0},
     {NULL, 0, NULL, NULL, 0},
 };
-static const menu_item_t bm_bar_wb[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Wayback", 0, bm_wayback, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
+static const menu_item_t bm_bar_wb[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Wayback", 0, bm_wayback, NULL, 0}, {"&Style", 0, bm_style, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
 
 static void wb_set_mode(browser_t *b, bool wb)
 {
@@ -1794,6 +2249,9 @@ static void browser_open(const char *arg, bool wb)
     w->user = b;
     b->win = w;
     b->focus_link = -1;
+    b->sel_box = -1;
+    b->style_on = true;
+    strcpy(b->scope, "/*");
     strcpy(b->wb_date, "20050101");
     s_br = b;
     wm_set_menubar(w, wb ? bm_bar_wb : bm_bar);

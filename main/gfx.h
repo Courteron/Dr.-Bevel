@@ -74,6 +74,9 @@ char gfx_label_mnemonic(const char *s);                                   // low
 // row in the font tables plus the bytes the glyph spans; gfx_glyph_back the bytes of the glyph
 // ending just before a caret position
 int gfx_glyph(const char *s, int i, int len, int *bytes);
+// raw glyph bitmaps for scaled text (src 0 = UI font, 1 = 8x16 mono): rows are 16 bits, bit15 = left
+int gfx_glyph_adv(int src, int gi);
+int gfx_glyph_info(int src, int gi, uint16_t *rows, int *h);   // returns the advance, h = number of rows
 int gfx_glyph_back(const char *s, int pos);
 int gfx_glyphs(const char *s, int len);  // number of glyphs in len bytes (len < 0: NUL-terminated)
 

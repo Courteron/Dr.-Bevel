@@ -382,6 +382,20 @@ int IRAM_ATTR gfx_text(gfx_t *g, int x, int y, const char *s, int len, int font,
     return wx - start;
 }
 
+int gfx_glyph_adv(int src, int gi) { return src ? 8 : font_ui_adv[gi]; }
+
+int gfx_glyph_info(int src, int gi, uint16_t *rows, int *h)
+{
+    if (src) {
+        for (int j = 0; j < 16; j++) rows[j] = (uint16_t)((uint16_t)font_mono[gi][j] << 8);
+        *h = 16;
+        return 8;
+    }
+    for (int j = 0; j < FONT_UI_H; j++) rows[j] = font_ui_rows[gi][j];
+    *h = FONT_UI_H;
+    return font_ui_adv[gi];
+}
+
 int gfx_label_w(const char *s, int font)
 {
     int len = strlen(s), w = 0;
